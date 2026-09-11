@@ -17,32 +17,51 @@ function circularOffset(index: number, active: number, length: number) {
   return diff;
 }
 
+function getLayout(width: number) {
+  const cardWidth = width >= 1280 ? 300 : width >= 1024 ? 268 : width >= 768 ? 240 : Math.min(width * 0.42, 220);
+  const padding = width >= 1280 ? 64 : width >= 768 ? 36 : 16;
+  const spacing = Math.max(118, (width / 2 - cardWidth / 2 - padding) / 2);
+  return { spacing, cardWidth };
+}
+
 function CoverCard({
   photo,
   offset,
   onSelect,
+  spacing,
+  cardWidth,
 }: {
   photo: PortfolioPhoto;
   offset: number;
   onSelect: () => void;
+  spacing: number;
+  cardWidth: number;
 }) {
   const abs = Math.abs(offset);
   if (abs > 4) return null;
 
   const isCenter = offset === 0;
   const categoryHref = `/portfolio?category=${encodeURIComponent(photo.category)}`;
+  const cardHeight = (cardWidth * 4) / 3;
 
   return (
     <motion.div
-      className="absolute left-1/2 top-1/2 w-[min(42vw,240px)] aspect-[3/4] ml-[calc(min(42vw,240px)/-2)] mt-[calc(min(42vw,240px)*-2/3)]"
-      style={{ transformStyle: "preserve-3d", zIndex: 20 - abs }}
+      className="absolute left-1/2 top-1/2"
+      style={{
+        width: cardWidth,
+        height: cardHeight,
+        marginLeft: -cardWidth / 2,
+        marginTop: -cardHeight / 2,
+        transformStyle: "preserve-3d",
+        zIndex: 20 - abs,
+      }}
       initial={false}
       animate={{
-        x: offset * 168,
-        rotateY: offset * -22,
-        z: isCenter ? 80 : -abs * 70,
-        scale: isCenter ? 1 : 0.86,
-        opacity: abs >= 3 ? 0 : 1 - abs * 0.12,
+        x: offset * spacing,
+        rotateY: offset * -16,
+        z: isCenter ? 90 : -abs * 40,
+        scale: isCenter ? 1 : abs === 1 ? 0.9 : 0.8,
+        opacity: abs >= 3 ? 0 : 1 - abs * 0.08,
       }}
       transition={{ type: "spring", stiffness: 70, damping: 22, mass: 0.9 }}
     >
@@ -62,7 +81,7 @@ function CoverCard({
           alt={photo.title}
           fill
           className="object-cover"
-          sizes="240px"
+          sizes="(max-width: 768px) 42vw, 300px"
           priority={isCenter}
         />
         <div
@@ -85,6 +104,7 @@ export default function PortfolioGrid() {
   const [active, setActive] = useState(0);
   const [paused, setPaused] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(false);
+  const [layout, setLayout] = useState({ spacing: 168, cardWidth: 240 });
   const touchX = useRef<number | null>(null);
   const count = coverflow.length;
   const current = coverflow[active];
@@ -105,10 +125,19 @@ export default function PortfolioGrid() {
   }, []);
 
   useEffect(() => {
+    const update = () => setLayout(getLayout(window.innerWidth));
+    update();
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
+
+  useEffect(() => {
     if (paused || reduceMotion || count < 2) return;
     const timer = window.setInterval(() => go(1), 7500);
     return () => window.clearInterval(timer);
   }, [paused, reduceMotion, count, go]);
+
+  const stageHeight = Math.round(layout.cardWidth * (4 / 3) + 80);
 
   return (
     <section className="py-16 md:py-24 lg:py-32 bg-stone-100 overflow-hidden">
@@ -145,7 +174,7 @@ export default function PortfolioGrid() {
         </div>
       ) : (
         <div
-          className="relative mx-auto max-w-5xl px-4"
+          className="relative w-full px-2 sm:px-4"
           onMouseEnter={() => setPaused(true)}
           onMouseLeave={() => setPaused(false)}
           onTouchStart={(event) => {
@@ -159,8 +188,12 @@ export default function PortfolioGrid() {
           }}
         >
           <div
-            className="relative h-[420px] sm:h-[480px] md:h-[540px]"
-            style={{ perspective: "1400px", perspectiveOrigin: "50% 48%" }}
+            className="relative"
+            style={{
+              height: stageHeight,
+              perspective: "1600px",
+              perspectiveOrigin: "50% 48%",
+            }}
           >
             <div className="absolute inset-0" style={{ transformStyle: "preserve-3d" }}>
               {coverflow.map((photo, index) => (
@@ -169,6 +202,8 @@ export default function PortfolioGrid() {
                   photo={photo}
                   offset={circularOffset(index, active, count)}
                   onSelect={() => setActive(index)}
+                  spacing={layout.spacing}
+                  cardWidth={layout.cardWidth}
                 />
               ))}
             </div>
