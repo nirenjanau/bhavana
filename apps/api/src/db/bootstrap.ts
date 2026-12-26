@@ -1,7 +1,55 @@
 import bcrypt from "bcryptjs";
-import { queryOne } from "./client";
+import { query, queryOne } from "./client";
 
 const ADMIN_ID = "00000000-0000-0000-0000-000000000001";
+
+/**
+ * Ensures the columns and index from migration 002_selection_locking.sql exist
+ * on startup so production deployments that run `node dist/index.js` without a
+ * separate migrate step do not fail with missing-column errors.
+ */
+export async function ensureSelectionSchema(): Promise<void> {
+  await query(`
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS selections_locked         BOOLEAN NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS selections_locked_at      TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS selections_locked_by      UUID REFERENCES users(id) ON DELETE SET NULL,
+      ADD COLUMN IF NOT EXISTS last_selection_updated_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS selections_reviewed_at    TIMESTAMPTZ
+  `);
+
+  await query(`
+    ALTER TABLE photo_interactions
+      ADD COLUMN IF NOT EXISTS selected_at TIMESTAMPTZ
+  `);
+
+  await query(`
+    UPDATE photo_interactions
+    SET selected_at = updated_at
+    WHERE is_selected = true AND selected_at IS NULL
+  `);
+
+  await query(`
+    UPDATE users u
+    SET last_selection_updated_at = sub.last_updated
+    FROM (
+      SELECT client_id, MAX(updated_at) AS last_updated
+      FROM photo_interactions
+      WHERE is_selected = true
+      GROUP BY client_id
+    ) sub
+    WHERE u.id = sub.client_id
+      AND u.last_selection_updated_at IS NULL
+  `);
+
+  await query(`
+    CREATE INDEX IF NOT EXISTS idx_pi_client_selected_at
+      ON photo_interactions(client_id, selected_at DESC)
+      WHERE is_selected = true
+  `);
+
+  console.log("✓ Selection schema ready");
+}
 
 /**
  * Ensures the admin account exists and its password matches ADMIN_PASSWORD.
