@@ -44,12 +44,24 @@ export function requireAuth(req: Request, res: Response, next: NextFunction) {
   }
 }
 
-export function requireAdmin(req: Request, res: Response, next: NextFunction) {
-  requireAuth(req, res, () => {
-    if (req.user?.role !== "admin") {
-      return res.status(403).json({ error: "Admin access required" });
+export async function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  requireAuth(req, res, async () => {
+    try {
+      const user = req.user!;
+      if (user.role !== "admin") {
+        return res.status(403).json({ error: "Admin access required" });
+      }
+      const dbUser = await queryOne<{ id: string; role: string; is_active: boolean }>(
+        "SELECT id, role, is_active FROM users WHERE id = $1",
+        [user.userId]
+      );
+      if (!dbUser || !dbUser.is_active || dbUser.role !== "admin") {
+        return res.status(403).json({ error: "Admin access required" });
+      }
+      next();
+    } catch (err) {
+      next(err);
     }
-    next();
   });
 }
 
@@ -59,14 +71,18 @@ export async function requireClientOrAdmin(
   next: NextFunction
 ) {
   requireAuth(req, res, async () => {
-    const user = req.user!;
-    const dbUser = await queryOne<{ id: string; is_active: boolean }>(
-      "SELECT id, is_active FROM users WHERE id = $1",
-      [user.userId]
-    );
-    if (!dbUser || !dbUser.is_active) {
-      return res.status(403).json({ error: "Account is inactive" });
+    try {
+      const user = req.user!;
+      const dbUser = await queryOne<{ id: string; is_active: boolean }>(
+        "SELECT id, is_active FROM users WHERE id = $1",
+        [user.userId]
+      );
+      if (!dbUser || !dbUser.is_active) {
+        return res.status(403).json({ error: "Account is inactive" });
+      }
+      next();
+    } catch (err) {
+      next(err);
     }
-    next();
   });
 }

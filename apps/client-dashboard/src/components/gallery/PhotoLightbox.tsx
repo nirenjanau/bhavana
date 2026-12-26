@@ -2,17 +2,18 @@
 
 import { useEffect, useCallback } from "react";
 import Image from "next/image";
-import { X, Heart, CheckCircle, Download, Circle, ChevronLeft, ChevronRight } from "lucide-react";
+import { X, Heart, Download, ChevronLeft, ChevronRight, Lock } from "lucide-react";
 import type { Photo } from "@/types";
+import { formatTimestamp } from "@/lib/api";
 
 interface Props {
   photos: Photo[];
   currentIndex: number;
   onClose: () => void;
   onNavigate: (index: number) => void;
-  onLike: (id: string) => void;
   onSelect: (id: string) => void;
   onDownload: (photo: Photo) => void;
+  locked?: boolean;
 }
 
 export default function PhotoLightbox({
@@ -20,9 +21,9 @@ export default function PhotoLightbox({
   currentIndex,
   onClose,
   onNavigate,
-  onLike,
   onSelect,
   onDownload,
+  locked = false,
 }: Props) {
   const photo = photos[currentIndex];
   const hasPrev = currentIndex > 0;
@@ -59,48 +60,69 @@ export default function PhotoLightbox({
     >
       {/* Toolbar */}
       <div
-        className="flex items-center justify-between px-4 sm:px-6 py-4 flex-shrink-0"
+        className="flex items-center justify-between px-4 sm:px-6 py-4 flex-shrink-0 gap-3"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3 min-w-0">
-          <p className="text-white/50 text-xs truncate max-w-[160px] sm:max-w-xs">
-            {photo.filename}
-          </p>
-          <span className="text-white/25 text-xs flex-shrink-0">
-            {currentIndex + 1} / {photos.length}
-          </span>
+        <div className="min-w-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <p className="text-white/80 text-xs truncate max-w-[160px] sm:max-w-xs">
+              {photo.filename}
+            </p>
+            <span className="text-white/40 text-xs flex-shrink-0">
+              {currentIndex + 1} / {photos.length}
+            </span>
+          </div>
+          {photo.is_selected && photo.selected_at && (
+            <p className="text-rose-300/80 text-[11px] mt-0.5 truncate">
+              Selected {formatTimestamp(photo.selected_at)}
+            </p>
+          )}
         </div>
 
         <div className="flex items-center gap-2 flex-shrink-0">
-          {/* Like */}
+          {/* Favourite / Select for Album */}
           <button
-            onClick={() => onLike(photo.id)}
-            className={`flex items-center gap-1.5 px-3 py-2 text-xs rounded transition-all ${
-              photo.is_liked
-                ? "bg-red-500 text-white"
-                : "bg-stone-800 text-white hover:bg-red-500"
-            }`}
-          >
-            <Heart size={13} fill={photo.is_liked ? "currentColor" : "none"} />
-            <span className="hidden sm:inline">{photo.is_liked ? "Liked" : "Like"}</span>
-          </button>
-
-          {/* Select */}
-          <button
-            onClick={() => onSelect(photo.id)}
+            type="button"
+            disabled={locked}
+            onClick={() => {
+              if (!locked) onSelect(photo.id);
+            }}
+            title={
+              locked
+                ? "Selections are locked by Bhavana Studio"
+                : photo.is_selected
+                ? "Remove from My Album Selections"
+                : "Add to My Album Selections"
+            }
             className={`flex items-center gap-1.5 px-3 py-2 text-xs rounded transition-all ${
               photo.is_selected
-                ? "bg-stone-700 text-white"
-                : "bg-stone-800 text-white hover:bg-stone-700"
-            }`}
+                ? "bg-rose-600 text-white"
+                : "bg-stone-800 text-white hover:bg-rose-600"
+            } ${locked ? "opacity-70 cursor-not-allowed" : ""}`}
           >
-            {photo.is_selected ? <CheckCircle size={13} /> : <Circle size={13} />}
-            <span className="hidden sm:inline">{photo.is_selected ? "Selected" : "Select"}</span>
+            {locked ? (
+              <Lock size={13} />
+            ) : (
+              <Heart size={13} fill={photo.is_selected ? "currentColor" : "none"} />
+            )}
+            <span className="hidden sm:inline">
+              {locked
+                ? photo.is_selected
+                  ? "Selected (Locked)"
+                  : "Locked"
+                : photo.is_selected
+                ? "Selected"
+                : "Favourite"}
+            </span>
           </button>
 
           {/* Download */}
           <button
-            onClick={(e) => { e.stopPropagation(); onDownload(photo); }}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDownload(photo);
+            }}
             className="flex items-center gap-1.5 bg-stone-800 text-white px-3 py-2 text-xs rounded hover:bg-stone-700 transition-all"
           >
             <Download size={13} />
@@ -109,8 +131,10 @@ export default function PhotoLightbox({
 
           {/* Close */}
           <button
+            type="button"
             onClick={onClose}
-            className="p-2 text-white/50 hover:text-white transition-colors"
+            aria-label="Close preview"
+            className="p-2 text-white/60 hover:text-white transition-colors"
           >
             <X size={18} />
           </button>
@@ -122,17 +146,17 @@ export default function PhotoLightbox({
         className="flex-1 relative flex items-center justify-center"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Prev arrow */}
         <button
+          type="button"
           onClick={prev}
           disabled={!hasPrev}
+          aria-label="Previous photo"
           className="absolute left-2 sm:left-4 z-10 p-2 sm:p-3 rounded-full bg-stone-900/70 text-white hover:bg-stone-800 transition-all disabled:opacity-20 disabled:cursor-not-allowed"
         >
           <ChevronLeft size={24} />
         </button>
 
-        {/* Image */}
-        <div className="relative w-full h-full px-16 py-4">
+        <div className="relative w-full h-full px-12 sm:px-16 py-4">
           <Image
             src={photo.preview_url}
             alt={photo.filename}
@@ -143,10 +167,11 @@ export default function PhotoLightbox({
           />
         </div>
 
-        {/* Next arrow */}
         <button
+          type="button"
           onClick={next}
           disabled={!hasNext}
+          aria-label="Next photo"
           className="absolute right-2 sm:right-4 z-10 p-2 sm:p-3 rounded-full bg-stone-900/70 text-white hover:bg-stone-800 transition-all disabled:opacity-20 disabled:cursor-not-allowed"
         >
           <ChevronRight size={24} />

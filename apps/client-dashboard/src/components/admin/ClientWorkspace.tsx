@@ -18,13 +18,18 @@ import {
   X,
   CheckCircle,
   AlertCircle,
+  Lock,
+  Unlock,
 } from "lucide-react";
 import type { Client, Folder, StorageUsage } from "@/types";
+import ConfirmDialog from "@/components/ConfirmDialog";
 import {
   createFolder,
+  deleteAdminPhoto,
   deleteFolder,
   renameFolder,
   formatBytes,
+  setClientSelectionLock,
   updateClient,
 } from "@/lib/api";
 import { compressImage } from "@/lib/compress";
@@ -107,6 +112,13 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
   >([]);
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [lockConfirmOpen, setLockConfirmOpen] = useState(false);
+  const [lockBusy, setLockBusy] = useState(false);
+  const [deletePhotoTarget, setDeletePhotoTarget] = useState<{
+    id: string;
+    filename: string;
+  } | null>(null);
+  const [deletingPhoto, setDeletingPhoto] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // ─── Derived ─────────────────────────────────────────────────────────────
@@ -172,6 +184,38 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
       toast.success(`Quota set to ${gb} GB`);
     } catch {
       toast.error("Failed to update quota");
+    }
+  };
+
+  const handleToggleLock = async () => {
+    const nextLocked = !Boolean(client?.selections_locked);
+    setLockBusy(true);
+    try {
+      await setClientSelectionLock(token, clientId, nextLocked);
+      toast.success(
+        nextLocked ? "Client album selections locked" : "Client album selections unlocked"
+      );
+      setLockConfirmOpen(false);
+      await mutateClient();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update lock status");
+    } finally {
+      setLockBusy(false);
+    }
+  };
+
+  const handleDeletePhoto = async () => {
+    if (!deletePhotoTarget) return;
+    setDeletingPhoto(true);
+    try {
+      await deleteAdminPhoto(token, deletePhotoTarget.id);
+      toast.success(`Deleted "${deletePhotoTarget.filename}"`);
+      setDeletePhotoTarget(null);
+      await Promise.all([mutateDetail(), mutateStorage(), mutateClient()]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to delete photo");
+    } finally {
+      setDeletingPhoto(false);
     }
   };
 
@@ -281,8 +325,32 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
           <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-6">
             <div>
               <p className="text-xs tracking-widest uppercase text-stone-400 mb-1">Client Workspace</p>
-              <h1 className="text-3xl font-light text-stone-900">{client?.name ?? "Loading…"}</h1>
-              <p className="text-stone-500 text-sm mt-1">{client?.email}</p>
+              <div className="flex flex-wrap items-center gap-3">
+                <h1 className="text-3xl font-light text-stone-900">{client?.name ?? "Loading…"}</h1>
+                {client && (
+                  <button
+                    type="button"
+                    onClick={() => setLockConfirmOpen(true)}
+                    className={`inline-flex items-center gap-1.5 text-[11px] tracking-widest uppercase px-2.5 py-1 border transition-colors ${
+                      client.selections_locked
+                        ? "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100"
+                        : "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                    }`}
+                    title={
+                      client.selections_locked
+                        ? "Click to unlock selections"
+                        : "Click to lock selections"
+                    }
+                  >
+                    {client.selections_locked ? <Lock size={11} /> : <Unlock size={11} />}
+                    {client.selections_locked ? "Selections Locked" : "Selections Open"}
+                  </button>
+                )}
+              </div>
+              <p className="text-stone-500 text-sm mt-1">
+                {client?.email}
+                {client ? ` · ${Number(client.selected_photos ?? 0)} selected for album` : ""}
+              </p>
             </div>
 
             {/* Quota bar */}
@@ -573,16 +641,59 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
                     loading="lazy"
                   />
                   {p.is_selected && (
-                    <div className="absolute top-1.5 left-1.5 bg-emerald-500 text-white rounded-full p-0.5">
+                    <div
+                      className="absolute top-1.5 left-1.5 bg-rose-600 text-white rounded-full p-0.5"
+                      title="Selected for album"
+                    >
                       <CheckCircle size={12} />
                     </div>
                   )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDeletePhotoTarget({ id: p.id, filename: p.filename })
+                    }
+                    aria-label={`Delete original photo ${p.filename}`}
+                    title="Delete original photograph (Admin only)"
+                    className="absolute top-1.5 right-1.5 p-1.5 bg-white/90 border border-stone-200 rounded text-stone-500 hover:bg-red-50 hover:border-red-300 hover:text-red-600 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+                  >
+                    <Trash2 size={12} />
+                  </button>
                 </div>
               ))}
             </div>
           )}
         </section>
       </main>
+
+      <ConfirmDialog
+        open={lockConfirmOpen}
+        title={
+          client?.selections_locked
+            ? `Unlock selections for ${client?.name ?? "client"}?`
+            : `Lock selections for ${client?.name ?? "client"}?`
+        }
+        description={
+          client?.selections_locked
+            ? "The client will be able to add and remove favourites in My Album Selections again."
+            : "The client will still be able to view and download all photos, but will no longer be able to add or remove favourites until you unlock selections."
+        }
+        confirmLabel={client?.selections_locked ? "Unlock Selections" : "Lock Selections"}
+        busy={lockBusy}
+        onConfirm={handleToggleLock}
+        onCancel={() => setLockConfirmOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deletePhotoTarget)}
+        title="Delete original photograph?"
+        description={`This will permanently remove "${deletePhotoTarget?.filename ?? ""}" from the client gallery and remove all selection references. This action cannot be undone.`}
+        confirmLabel="Delete Original"
+        variant="danger"
+        busy={deletingPhoto}
+        onConfirm={handleDeletePhoto}
+        onCancel={() => setDeletePhotoTarget(null)}
+      />
     </div>
   );
 }

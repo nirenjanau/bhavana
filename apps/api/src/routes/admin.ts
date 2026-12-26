@@ -1,10 +1,32 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import multer from "multer";
 import bcrypt from "bcryptjs";
+import archiver from "archiver";
 import { body, validationResult } from "express-validator";
 import { requireAdmin } from "../middleware/auth";
 import { query, queryOne, withTransaction } from "../db/client";
-import { uploadBuffer, getPublicUrl } from "../utils/s3";
+import { uploadBuffer, getPublicUrl, resolveDownloadUrl } from "../utils/s3";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function csvCell(value: unknown): string {
+  const str = String(value ?? "");
+  // Prevent spreadsheet formula injection
+  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+function uniqueZipFilename(rawName: string, seen: Map<string, number>): string {
+  const safeName = rawName.replace(/[\\/]/g, "_").trim() || "photo";
+  const count = seen.get(safeName) ?? 0;
+  seen.set(safeName, count + 1);
+  if (count === 0) return safeName;
+  const dotIdx = safeName.lastIndexOf(".");
+  if (dotIdx > 0) {
+    return `${safeName.slice(0, dotIdx)} (${count})${safeName.slice(dotIdx)}`;
+  }
+  return `${safeName} (${count})`;
+}
 
 const router = Router();
 router.use(requireAdmin);
@@ -21,23 +43,41 @@ const upload = multer({
 // ─── CLIENTS ──────────────────────────────────────────────────────────────────
 
 // GET /api/admin/clients
-router.get("/clients", async (_req: Request, res: Response) => {
-  const clients = await query(
-    `SELECT
-       u.id, u.email, u.name, u.is_active, u.created_at,
-       u.storage_quota_bytes,
-       u.storage_used_bytes,
-       COUNT(DISTINCT cpa.photo_id)                                             AS total_photos,
-       COUNT(DISTINCT pi.photo_id) FILTER (WHERE pi.is_selected = true)         AS selected_photos,
-       COUNT(DISTINCT pi.photo_id) FILTER (WHERE pi.is_liked = true)            AS liked_photos
-     FROM users u
-     LEFT JOIN client_photo_access cpa ON cpa.client_id = u.id
-     LEFT JOIN photo_interactions pi   ON pi.client_id = u.id
-     WHERE u.role = 'client'
-     GROUP BY u.id
-     ORDER BY u.created_at DESC`
-  );
-  return res.json(clients);
+router.get("/clients", async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clients = await query(
+      `SELECT
+         u.id, u.email, u.name, u.is_active, u.created_at,
+         u.storage_quota_bytes,
+         u.storage_used_bytes,
+         u.selections_locked,
+         u.selections_locked_at,
+         u.last_selection_updated_at,
+         u.selections_reviewed_at,
+         (
+           u.last_selection_updated_at IS NOT NULL
+           AND (u.selections_reviewed_at IS NULL OR u.last_selection_updated_at > u.selections_reviewed_at)
+         ) AS has_modified_selections,
+         (
+           SELECT a.title FROM albums a
+           WHERE a.client_id = u.id AND a.parent_album_id IS NULL
+           ORDER BY a.sort_order ASC, a.created_at ASC
+           LIMIT 1
+         ) AS gallery_title,
+         COUNT(DISTINCT cpa.photo_id)                                             AS total_photos,
+         COUNT(DISTINCT pi.photo_id) FILTER (WHERE pi.is_selected = true)         AS selected_photos,
+         COUNT(DISTINCT pi.photo_id) FILTER (WHERE pi.is_liked = true)            AS liked_photos
+       FROM users u
+       LEFT JOIN client_photo_access cpa ON cpa.client_id = u.id
+       LEFT JOIN photo_interactions pi   ON pi.client_id = u.id
+       WHERE u.role = 'client'
+       GROUP BY u.id
+       ORDER BY u.created_at DESC`
+    );
+    return res.json(clients);
+  } catch (err) {
+    return next(err);
+  }
 });
 
 // DELETE /api/admin/clients/:id  — permanently delete a client + all their photos & folders
@@ -104,31 +144,353 @@ router.post(
 );
 
 // GET /api/admin/clients/:id
-router.get("/clients/:id", async (req: Request, res: Response) => {
-  const client = await queryOne(
-    `SELECT id, email, name, is_active, created_at,
-            storage_quota_bytes, storage_used_bytes
-     FROM users
-     WHERE id = $1 AND role = 'client'`,
-    [req.params.id]
-  );
-  if (!client) return res.status(404).json({ error: "Client not found" });
+router.get("/clients/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (!UUID_RE.test(req.params.id)) {
+      return res.status(400).json({ error: "Invalid client ID" });
+    }
+    const client = await queryOne(
+      `SELECT id, email, name, is_active, created_at,
+              storage_quota_bytes, storage_used_bytes,
+              selections_locked, selections_locked_at,
+              last_selection_updated_at, selections_reviewed_at,
+              (
+                last_selection_updated_at IS NOT NULL
+                AND (selections_reviewed_at IS NULL OR last_selection_updated_at > selections_reviewed_at)
+              ) AS has_modified_selections
+       FROM users
+       WHERE id = $1 AND role = 'client'`,
+      [req.params.id]
+    );
+    if (!client) return res.status(404).json({ error: "Client not found" });
 
-  const photos = await query(
-    `SELECT
-       p.id, p.filename, p.thumbnail_url, p.preview_url, p.original_url,
-       p.album_id, p.file_size,
-       COALESCE(pi.is_liked, false)    AS is_liked,
-       COALESCE(pi.is_selected, false) AS is_selected
-     FROM photos p
-     INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
-     LEFT JOIN photo_interactions pi    ON pi.photo_id = p.id AND pi.client_id = $1
-     WHERE cpa.client_id = $1
-     ORDER BY p.created_at DESC`,
-    [req.params.id]
-  );
+    const photos = await query(
+      `SELECT
+         p.id, p.filename, p.thumbnail_url, p.preview_url, p.original_url,
+         p.album_id, p.file_size, p.width, p.height,
+         COALESCE(pi.is_liked, false)    AS is_liked,
+         COALESCE(pi.is_selected, false) AS is_selected,
+         pi.selected_at
+       FROM photos p
+       INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
+       LEFT JOIN photo_interactions pi    ON pi.photo_id = p.id AND pi.client_id = $1
+       WHERE cpa.client_id = $1
+       ORDER BY p.created_at DESC`,
+      [req.params.id]
+    );
 
-  return res.json({ client, photos });
+    return res.json({ client, photos });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// GET /api/admin/clients/:id/selections
+router.get("/clients/:id/selections", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clientId = req.params.id;
+    if (!UUID_RE.test(clientId)) {
+      return res.status(400).json({ error: "Invalid client ID" });
+    }
+
+    const client = await queryOne<{
+      id: string;
+      name: string;
+      email: string;
+      selections_locked: boolean;
+      selections_locked_at: string | null;
+      last_selection_updated_at: string | null;
+      selections_reviewed_at: string | null;
+      has_modified_selections: boolean;
+      gallery_title: string | null;
+      total_photos: string;
+    }>(
+      `SELECT
+         u.id, u.name, u.email,
+         u.selections_locked, u.selections_locked_at,
+         u.last_selection_updated_at, u.selections_reviewed_at,
+         (
+           u.last_selection_updated_at IS NOT NULL
+           AND (u.selections_reviewed_at IS NULL OR u.last_selection_updated_at > u.selections_reviewed_at)
+         ) AS has_modified_selections,
+         (
+           SELECT a.title FROM albums a
+           WHERE a.client_id = u.id AND a.parent_album_id IS NULL
+           ORDER BY a.sort_order ASC, a.created_at ASC
+           LIMIT 1
+         ) AS gallery_title,
+         (SELECT COUNT(*) FROM client_photo_access cpa WHERE cpa.client_id = u.id) AS total_photos
+       FROM users u
+       WHERE u.id = $1 AND u.role = 'client'`,
+      [clientId]
+    );
+
+    if (!client) return res.status(404).json({ error: "Client not found" });
+
+    const selected = await query(
+      `SELECT
+         p.id AS photo_id, p.filename, p.thumbnail_url, p.preview_url,
+         p.original_url, p.original_key, p.width, p.height, p.file_size,
+         p.album_id, pi.selected_at, pi.updated_at
+       FROM photo_interactions pi
+       INNER JOIN photos p ON p.id = pi.photo_id
+       INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id AND cpa.client_id = $1
+       WHERE pi.client_id = $1 AND pi.is_selected = true
+       ORDER BY pi.selected_at DESC NULLS LAST, pi.updated_at DESC`,
+      [clientId]
+    );
+
+    return res.json({
+      client: {
+        ...client,
+        gallery_title: client.gallery_title ?? client.name,
+        total_photos: parseInt(client.total_photos),
+        selected_count: selected.length,
+      },
+      selected,
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// PATCH /api/admin/clients/:id/selection-lock
+router.patch("/clients/:id/selection-lock", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clientId = req.params.id;
+    if (!UUID_RE.test(clientId)) {
+      return res.status(400).json({ error: "Invalid client ID" });
+    }
+    const { locked } = req.body as { locked?: unknown };
+    if (typeof locked !== "boolean") {
+      return res.status(400).json({ error: "locked must be a boolean" });
+    }
+
+    const exists = await queryOne(
+      "SELECT id FROM users WHERE id = $1 AND role = 'client'",
+      [clientId]
+    );
+    if (!exists) return res.status(404).json({ error: "Client not found" });
+
+    const [updated] = await query(
+      `UPDATE users
+       SET selections_locked = $1,
+           selections_locked_at = CASE WHEN $1 THEN NOW() ELSE NULL END,
+           selections_locked_by = CASE WHEN $1 THEN $2::uuid ELSE NULL END,
+           selections_reviewed_at = CASE WHEN $1 THEN NOW() ELSE selections_reviewed_at END
+       WHERE id = $3 AND role = 'client'
+       RETURNING id, selections_locked, selections_locked_at, last_selection_updated_at, selections_reviewed_at`,
+      [locked, req.user!.userId, clientId]
+    );
+
+    return res.json(updated);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POST /api/admin/clients/:id/selections/reviewed
+router.post("/clients/:id/selections/reviewed", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clientId = req.params.id;
+    if (!UUID_RE.test(clientId)) {
+      return res.status(400).json({ error: "Invalid client ID" });
+    }
+    const updated = await queryOne(
+      `UPDATE users
+       SET selections_reviewed_at = NOW()
+       WHERE id = $1 AND role = 'client'
+       RETURNING id, selections_reviewed_at`,
+      [clientId]
+    );
+    if (!updated) return res.status(404).json({ error: "Client not found" });
+    return res.json(updated);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// GET /api/admin/clients/:id/download/:photoId
+router.get("/clients/:id/download/:photoId", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id: clientId, photoId } = req.params;
+    if (!UUID_RE.test(clientId) || !UUID_RE.test(photoId)) {
+      return res.status(400).json({ error: "Invalid client or photo ID" });
+    }
+
+    const photo = await queryOne<{
+      original_key: string;
+      original_url: string;
+      filename: string;
+    }>(
+      `SELECT p.original_key, p.original_url, p.filename
+       FROM photos p
+       INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
+       WHERE p.id = $1 AND cpa.client_id = $2`,
+      [photoId, clientId]
+    );
+    if (!photo) return res.status(404).json({ error: "Photo not found" });
+
+    const url = await resolveDownloadUrl(photo.original_key, photo.original_url, 900);
+    return res.json({ url, filename: photo.filename });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POST /api/admin/clients/:id/selections/download  – ZIP download of a client's selected photos
+router.post("/clients/:id/selections/download", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clientId = req.params.id;
+    if (!UUID_RE.test(clientId)) {
+      return res.status(400).json({ error: "Invalid client ID" });
+    }
+
+    const client = await queryOne<{ name: string }>(
+      "SELECT name FROM users WHERE id = $1 AND role = 'client'",
+      [clientId]
+    );
+    if (!client) return res.status(404).json({ error: "Client not found" });
+
+    const { photoIds } = req.body as { photoIds?: unknown };
+    let photos: Array<{ original_key: string; original_url: string; filename: string }>;
+
+    if (Array.isArray(photoIds) && photoIds.length > 0) {
+      if (photoIds.some((id) => typeof id !== "string" || !UUID_RE.test(id))) {
+        return res.status(400).json({ error: "Invalid photo ID in list" });
+      }
+      photos = await query<{ original_key: string; original_url: string; filename: string }>(
+        `SELECT p.original_key, p.original_url, p.filename
+         FROM photos p
+         INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
+         WHERE p.id = ANY($1::uuid[]) AND cpa.client_id = $2`,
+        [photoIds, clientId]
+      );
+    } else {
+      photos = await query<{ original_key: string; original_url: string; filename: string }>(
+        `SELECT p.original_key, p.original_url, p.filename
+         FROM photos p
+         INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
+         INNER JOIN photo_interactions pi ON pi.photo_id = p.id AND pi.client_id = $1
+         WHERE cpa.client_id = $1 AND pi.is_selected = true
+         ORDER BY pi.selected_at ASC NULLS LAST, p.filename ASC`,
+        [clientId]
+      );
+    }
+
+    if (photos.length === 0) {
+      return res.status(400).json({ error: "No selected photos to download" });
+    }
+
+    const safeClientSlug = client.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "client";
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${safeClientSlug}-album-selections.zip"`
+    );
+
+    const archive = archiver("zip", { zlib: { level: 6 } });
+    archive.pipe(res);
+
+    const seenNames = new Map<string, number>();
+    const { Readable } = await import("stream");
+    for (const photo of photos) {
+      const url = await resolveDownloadUrl(photo.original_key, photo.original_url, 300);
+      const response = await fetch(url);
+      if (response.ok && response.body) {
+        const nodeStream = Readable.fromWeb(
+          response.body as import("stream/web").ReadableStream
+        );
+        archive.append(nodeStream, { name: uniqueZipFilename(photo.filename, seenNames) });
+      }
+    }
+
+    await archive.finalize();
+    return res;
+  } catch (err) {
+    if (!res.headersSent) return next(err);
+    return res.end();
+  }
+});
+
+// GET /api/admin/clients/:id/selections/export?format=csv|json
+router.get("/clients/:id/selections/export", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clientId = req.params.id;
+    if (!UUID_RE.test(clientId)) {
+      return res.status(400).json({ error: "Invalid client ID" });
+    }
+
+    const client = await queryOne<{
+      id: string;
+      name: string;
+      email: string;
+      selections_locked: boolean;
+      last_selection_updated_at: string | null;
+    }>(
+      `SELECT id, name, email, selections_locked, last_selection_updated_at
+       FROM users WHERE id = $1 AND role = 'client'`,
+      [clientId]
+    );
+    if (!client) return res.status(404).json({ error: "Client not found" });
+
+    const rows = await query<{
+      photo_id: string;
+      filename: string;
+      selected_at: string | null;
+      width: number | null;
+      height: number | null;
+      file_size: string | number;
+    }>(
+      `SELECT p.id AS photo_id, p.filename, pi.selected_at, p.width, p.height, p.file_size
+       FROM photo_interactions pi
+       INNER JOIN photos p ON p.id = pi.photo_id
+       INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id AND cpa.client_id = $1
+       WHERE pi.client_id = $1 AND pi.is_selected = true
+       ORDER BY pi.selected_at ASC NULLS LAST, p.filename ASC`,
+      [clientId]
+    );
+
+    const safeClientSlug = client.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "client";
+    const format = (req.query.format as string)?.toLowerCase() === "json" ? "json" : "csv";
+
+    if (format === "json") {
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="${safeClientSlug}-selected-photos.json"`
+      );
+      return res.json({
+        client: {
+          id: client.id,
+          name: client.name,
+          email: client.email,
+          selections_locked: client.selections_locked,
+          last_selection_updated_at: client.last_selection_updated_at,
+        },
+        selected_count: rows.length,
+        photos: rows,
+      });
+    }
+
+    const header = ["photo_id", "filename", "selected_at", "width", "height", "file_size_bytes"]
+      .map(csvCell)
+      .join(",");
+    const lines = rows.map((r) =>
+      [r.photo_id, r.filename, r.selected_at ?? "", r.width ?? "", r.height ?? "", r.file_size ?? 0]
+        .map(csvCell)
+        .join(",")
+    );
+    const csv = [header, ...lines].join("\r\n");
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${safeClientSlug}-selected-photos.csv"`
+    );
+    return res.send(csv);
+  } catch (err) {
+    return next(err);
+  }
 });
 
 // PATCH /api/admin/clients/:id
@@ -522,59 +884,78 @@ router.delete("/photos/assign", async (req: Request, res: Response) => {
   return res.json({ removed: photo_ids.length });
 });
 
-// DELETE /api/admin/photos/:id  – hard-delete a photo + refund quota
-router.delete("/photos/:id", async (req: Request, res: Response) => {
-  await withTransaction(async (tx) => {
-    const photo = await tx.queryOne<{ client_id: string | null; file_size: number }>(
-      "SELECT client_id, file_size FROM photos WHERE id = $1",
-      [req.params.id]
-    );
-    if (photo && photo.client_id) {
-      await tx.query(
-        "UPDATE users SET storage_used_bytes = GREATEST(0, storage_used_bytes - $1) WHERE id = $2",
-        [photo.file_size, photo.client_id]
-      );
+// DELETE /api/admin/photos/:id  – hard-delete a photo + refund quota (admin only)
+router.delete("/photos/:id", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    if (!UUID_RE.test(req.params.id)) {
+      return res.status(400).json({ error: "Invalid photo ID" });
     }
-    await tx.query("DELETE FROM photos WHERE id = $1", [req.params.id]);
-  });
-  return res.json({ deleted: true });
+    const deleted = await withTransaction(async (tx) => {
+      const photo = await tx.queryOne<{ client_id: string | null; file_size: number }>(
+        "SELECT client_id, file_size FROM photos WHERE id = $1",
+        [req.params.id]
+      );
+      if (!photo) return false;
+      if (photo.client_id) {
+        await tx.query(
+          "UPDATE users SET storage_used_bytes = GREATEST(0, storage_used_bytes - $1) WHERE id = $2",
+          [photo.file_size, photo.client_id]
+        );
+      }
+      await tx.query("DELETE FROM photos WHERE id = $1", [req.params.id]);
+      return true;
+    });
+    if (!deleted) return res.status(404).json({ error: "Photo not found" });
+    return res.json({ deleted: true });
+  } catch (err) {
+    return next(err);
+  }
 });
 
 // GET /api/admin/photos
-router.get("/photos", async (req: Request, res: Response) => {
-  const page = Math.max(1, parseInt(req.query.page as string) || 1);
-  const limit = Math.min(100, parseInt(req.query.limit as string) || 48);
-  const offset = (page - 1) * limit;
+router.get("/photos", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page as string) || 1);
+    const limit = Math.min(100, parseInt(req.query.limit as string) || 48);
+    const offset = (page - 1) * limit;
 
-  const photos = await query(
-    `SELECT p.*, u.name AS uploader_name,
-            COUNT(cpa.client_id) AS assigned_clients
-     FROM photos p
-     LEFT JOIN users u ON u.id = p.uploaded_by
-     LEFT JOIN client_photo_access cpa ON cpa.photo_id = p.id
-     GROUP BY p.id, u.name
-     ORDER BY p.created_at DESC
-     LIMIT $1 OFFSET $2`,
-    [limit, offset]
-  );
-  return res.json(photos);
+    const photos = await query(
+      `SELECT p.*, u.name AS uploader_name,
+              COUNT(cpa.client_id) AS assigned_clients
+       FROM photos p
+       LEFT JOIN users u ON u.id = p.uploaded_by
+       LEFT JOIN client_photo_access cpa ON cpa.photo_id = p.id
+       GROUP BY p.id, u.name
+       ORDER BY p.created_at DESC
+       LIMIT $1 OFFSET $2`,
+      [limit, offset]
+    );
+    return res.json(photos);
+  } catch (err) {
+    return next(err);
+  }
 });
 
 // GET /api/admin/selections  – all client selected photos
-router.get("/selections", async (_req: Request, res: Response) => {
-  const selections = await query(
-    `SELECT
-       u.id AS client_id, u.name AS client_name, u.email AS client_email,
-       p.id AS photo_id, p.filename, p.thumbnail_url, p.preview_url, p.original_url,
-       p.original_key,
-       pi.updated_at AS selected_at
-     FROM photo_interactions pi
-     INNER JOIN users u  ON u.id = pi.client_id
-     INNER JOIN photos p ON p.id = pi.photo_id
-     WHERE pi.is_selected = true
-     ORDER BY u.name, pi.updated_at DESC`
-  );
-  return res.json(selections);
+router.get("/selections", async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const selections = await query(
+      `SELECT
+         u.id AS client_id, u.name AS client_name, u.email AS client_email,
+         u.selections_locked, u.last_selection_updated_at,
+         p.id AS photo_id, p.filename, p.thumbnail_url, p.preview_url, p.original_url,
+         p.original_key,
+         COALESCE(pi.selected_at, pi.updated_at) AS selected_at
+       FROM photo_interactions pi
+       INNER JOIN users u  ON u.id = pi.client_id
+       INNER JOIN photos p ON p.id = pi.photo_id
+       WHERE pi.is_selected = true
+       ORDER BY u.name, COALESCE(pi.selected_at, pi.updated_at) DESC`
+    );
+    return res.json(selections);
+  } catch (err) {
+    return next(err);
+  }
 });
 
 // GET /api/admin/likes  – all client liked photos
