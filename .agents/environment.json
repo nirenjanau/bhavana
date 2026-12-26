@@ -1,0 +1,3 @@
+{
+  "install": "[ -f .env ] || cp .env.example .env && npm ci --no-audit --no-fund && NEXT_TELEMETRY_DISABLED=1 npm run build && if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then docker compose up -d --wait postgres redis && PG_USER=\"$(grep -E '^POSTGRES_USER=' .env | head -n1 | cut -d= -f2- || true)\" && PG_PASS=\"$(grep -E '^POSTGRES_PASSWORD=' .env | head -n1 | cut -d= -f2- || true)\" && PG_DB=\"$(grep -E '^POSTGRES_DB=' .env | head -n1 | cut -d= -f2- || true)\" && if [ -n \"$PG_USER\" ] && [ -n \"$PG_PASS\" ] && [ -n \"$PG_DB\" ]; then DATABASE_URL=\"postgresql://${PG_USER}:${PG_PASS}@localhost:5433/${PG_DB}\" npm run db:migrate; fi; fi"
+}
