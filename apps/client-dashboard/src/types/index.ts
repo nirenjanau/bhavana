@@ -9,12 +9,17 @@ export interface Photo {
   height: number;
   is_liked: boolean;
   is_selected: boolean;
+  selected_at?: string | null;
 }
 
 export interface GalleryStats {
   total: number;
   liked: number;
   selected: number;
+  selections_locked?: boolean;
+  selections_locked_at?: string | null;
+  last_selection_updated_at?: string | null;
+  gallery_title?: string;
 }
 
 export interface Pagination {
@@ -40,6 +45,44 @@ export interface Client {
   liked_photos: number;
   storage_quota_bytes: number | string;
   storage_used_bytes: number | string;
+  selections_locked?: boolean;
+  selections_locked_at?: string | null;
+  last_selection_updated_at?: string | null;
+  selections_reviewed_at?: string | null;
+  has_modified_selections?: boolean;
+  gallery_title?: string | null;
+}
+
+export interface AdminSelectedPhoto {
+  photo_id: string;
+  filename: string;
+  thumbnail_url: string;
+  preview_url: string;
+  original_url: string;
+  original_key: string;
+  width: number | null;
+  height: number | null;
+  file_size: number | string;
+  album_id: string | null;
+  selected_at: string | null;
+  updated_at: string;
+}
+
+export interface AdminClientSelectionsResponse {
+  client: {
+    id: string;
+    name: string;
+    email: string;
+    gallery_title: string;
+    total_photos: number;
+    selected_count: number;
+    selections_locked: boolean;
+    selections_locked_at: string | null;
+    last_selection_updated_at: string | null;
+    selections_reviewed_at: string | null;
+    has_modified_selections: boolean;
+  };
+  selected: AdminSelectedPhoto[];
 }
 
 export interface Folder {

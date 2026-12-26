@@ -12,7 +12,7 @@ import galleryRouter from "./routes/gallery";
 import adminRouter from "./routes/admin";
 import portfolioRouter from "./routes/portfolio";
 import contactRouter from "./routes/contact";
-import { ensureAdminUser } from "./db/bootstrap";
+import { ensureAdminUser, ensureSelectionSchema } from "./db/bootstrap";
 
 const app = express();
 const PORT = process.env.PORT ?? 4000;
@@ -78,6 +78,11 @@ app.use(
 
 app.listen(PORT, async () => {
   console.log(`✓ Bhavana API running on http://localhost:${PORT}`);
+  try {
+    await ensureSelectionSchema();
+  } catch (err) {
+    console.error("Selection schema bootstrap failed:", err);
+  }
   try {
     await ensureAdminUser();
   } catch (err) {

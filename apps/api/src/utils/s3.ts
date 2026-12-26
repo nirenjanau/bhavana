@@ -68,6 +68,26 @@ export async function getPresignedDownloadUrl(
   );
 }
 
+/**
+ * Resolves a download URL for a photo. Uses S3 presigned URLs for all real
+ * storage keys; allows direct local URLs only for `local-demo/` fixtures
+ * outside production when MinIO is not running.
+ */
+export async function resolveDownloadUrl(
+  originalKey: string,
+  originalUrl: string,
+  expiresIn = 900
+): Promise<string> {
+  if (
+    process.env.NODE_ENV !== "production" &&
+    originalKey.startsWith("local-demo/") &&
+    /^https?:\/\//i.test(originalUrl)
+  ) {
+    return originalUrl;
+  }
+  return getPresignedDownloadUrl(originalKey, expiresIn);
+}
+
 export async function deleteObject(key: string): Promise<void> {
   await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key }));
 }

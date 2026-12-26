@@ -1,4 +1,20 @@
+import type {
+  AdminClientSelectionsResponse,
+  Folder,
+  StorageUsage,
+} from "@/types";
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
+
+export class ApiError extends Error {
+  status: number;
+  locked?: boolean;
+  constructor(message: string, status: number, locked?: boolean) {
+    super(message);
+    this.status = status;
+    this.locked = locked;
+  }
+}
 
 export async function apiFetch<T>(
   path: string,
@@ -15,8 +31,11 @@ export async function apiFetch<T>(
   });
 
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: "Request failed" }));
-    throw new Error((err as { error?: string }).error ?? "Request failed");
+    const err = await res
+      .json()
+      .catch(() => ({ error: "Request failed" }));
+    const parsed = err as { error?: string; locked?: boolean };
+    throw new ApiError(parsed.error ?? "Request failed", res.status, parsed.locked);
   }
 
   return res.json() as Promise<T>;
@@ -30,12 +49,35 @@ export async function toggleLike(photoId: string, token: string) {
   );
 }
 
-export async function toggleSelect(photoId: string, token: string) {
-  return apiFetch<{ is_selected: boolean }>(
-    `/api/gallery/photos/${photoId}/select`,
-    token,
-    { method: "POST" }
-  );
+export async function toggleSelect(
+  photoId: string,
+  token: string,
+  selected?: boolean
+) {
+  return apiFetch<{
+    is_selected: boolean;
+    selected_at: string | null;
+    last_selection_updated_at: string;
+  }>(`/api/gallery/photos/${photoId}/select`, token, {
+    method: "POST",
+    body: selected !== undefined ? JSON.stringify({ selected }) : undefined,
+  });
+}
+
+export async function bulkSelect(
+  photoIds: string[],
+  selected: boolean,
+  token: string
+) {
+  return apiFetch<{
+    updated: number;
+    selected: boolean;
+    selected_at: string | null;
+    last_selection_updated_at: string;
+  }>(`/api/gallery/photos/bulk-select`, token, {
+    method: "POST",
+    body: JSON.stringify({ photoIds, selected }),
+  });
 }
 
 export async function getDownloadUrl(photoId: string, token: string) {
@@ -55,11 +97,12 @@ export async function bulkDownload(token: string, photoIds?: string[]) {
     },
     body: JSON.stringify({ photoIds }),
   });
-  if (!res.ok) throw new Error("Bulk download failed");
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: "Bulk download failed" }));
+    throw new ApiError((err as { error?: string }).error ?? "Bulk download failed", res.status);
+  }
   return res.blob();
 }
-
-import type { Folder, StorageUsage } from "@/types";
 
 // ─── Admin: folders & storage ─────────────────────────────────────────────────
 
@@ -106,6 +149,12 @@ export function deleteFolder(token: string, id: string) {
   });
 }
 
+export function deleteAdminPhoto(token: string, photoId: string) {
+  return apiFetch<{ deleted: true }>(`/api/admin/photos/${photoId}`, token, {
+    method: "DELETE",
+  });
+}
+
 export function getClientStorage(token: string, clientId: string) {
   return apiFetch<StorageUsage>(`/api/admin/clients/${clientId}/storage`, token);
 }
@@ -134,7 +183,90 @@ export function updateClient(
   });
 }
 
-// ─── Human-friendly byte formatting ───────────────────────────────────────────
+// ─── Admin: album selections & locking ────────────────────────────────────────
+
+export function getAdminClientSelections(token: string, clientId: string) {
+  return apiFetch<AdminClientSelectionsResponse>(
+    `/api/admin/clients/${clientId}/selections`,
+    token
+  );
+}
+
+export function setClientSelectionLock(
+  token: string,
+  clientId: string,
+  locked: boolean
+) {
+  return apiFetch<{
+    id: string;
+    selections_locked: boolean;
+    selections_locked_at: string | null;
+    last_selection_updated_at: string | null;
+    selections_reviewed_at: string | null;
+  }>(`/api/admin/clients/${clientId}/selection-lock`, token, {
+    method: "PATCH",
+    body: JSON.stringify({ locked }),
+  });
+}
+
+export function markClientSelectionsReviewed(token: string, clientId: string) {
+  return apiFetch<{ id: string; selections_reviewed_at: string }>(
+    `/api/admin/clients/${clientId}/selections/reviewed`,
+    token,
+    { method: "POST" }
+  );
+}
+
+export function getAdminClientPhotoDownloadUrl(
+  token: string,
+  clientId: string,
+  photoId: string
+) {
+  return apiFetch<{ url: string; filename: string }>(
+    `/api/admin/clients/${clientId}/download/${photoId}`,
+    token
+  );
+}
+
+export async function downloadAdminClientSelectionsZip(
+  token: string,
+  clientId: string,
+  photoIds?: string[]
+) {
+  const res = await fetch(`${API_URL}/api/admin/clients/${clientId}/selections/download`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(photoIds && photoIds.length > 0 ? { photoIds } : {}),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: "ZIP download failed" }));
+    throw new ApiError((err as { error?: string }).error ?? "ZIP download failed", res.status);
+  }
+  return res.blob();
+}
+
+export async function exportAdminClientSelections(
+  token: string,
+  clientId: string,
+  format: "csv" | "json" = "csv"
+) {
+  const res = await fetch(
+    `${API_URL}/api/admin/clients/${clientId}/selections/export?format=${format}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: "Export failed" }));
+    throw new ApiError((err as { error?: string }).error ?? "Export failed", res.status);
+  }
+  return res.blob();
+}
+
+// ─── Formatting helpers ───────────────────────────────────────────────────────
 
 export function formatBytes(bytes: number | string): string {
   const n = typeof bytes === "string" ? Number(bytes) : bytes;
@@ -143,4 +275,17 @@ export function formatBytes(bytes: number | string): string {
   const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
   const value = n / Math.pow(1024, i);
   return `${value.toFixed(value >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+export function formatTimestamp(ts?: string | null): string {
+  if (!ts) return "—";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
