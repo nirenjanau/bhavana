@@ -1,11 +1,25 @@
 import { Router, Request, Response, NextFunction } from "express";
 import multer from "multer";
 import bcrypt from "bcryptjs";
-import archiver from "archiver";
 import { body, validationResult } from "express-validator";
 import { requireAdmin } from "../middleware/auth";
 import { query, queryOne, withTransaction } from "../db/client";
 import { uploadBuffer, getPublicUrl, resolveDownloadUrl } from "../utils/s3";
+import {
+  UPLOAD_CATEGORIES,
+  createResumableUploadSession,
+  deleteDriveFile,
+  ensureClientDriveFolders,
+  getClientDriveFolders,
+  getDriveFileMetadata,
+  getDriveFileStream,
+} from "../services/googleDriveStorage";
+import {
+  applyPhotoUrls,
+  normalizeMediaVariant,
+  setPrivateMediaHeaders,
+} from "../utils/photoUrls";
+import { streamPhotosAsZip, type ZipDownloadPhotoRow } from "../utils/zipStream";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -14,18 +28,6 @@ function csvCell(value: unknown): string {
   // Prevent spreadsheet formula injection
   const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
   return `"${safe.replace(/"/g, '""')}"`;
-}
-
-function uniqueZipFilename(rawName: string, seen: Map<string, number>): string {
-  const safeName = rawName.replace(/[\\/]/g, "_").trim() || "photo";
-  const count = seen.get(safeName) ?? 0;
-  seen.set(safeName, count + 1);
-  if (count === 0) return safeName;
-  const dotIdx = safeName.lastIndexOf(".");
-  if (dotIdx > 0) {
-    return `${safeName.slice(0, dotIdx)} (${count})${safeName.slice(dotIdx)}`;
-  }
-  return `${safeName} (${count})`;
 }
 
 const router = Router();
@@ -164,10 +166,11 @@ router.get("/clients/:id", async (req: Request, res: Response, next: NextFunctio
     );
     if (!client) return res.status(404).json({ error: "Client not found" });
 
-    const photos = await query(
+    const photos = await query<Record<string, unknown>>(
       `SELECT
          p.id, p.filename, p.thumbnail_url, p.preview_url, p.original_url,
-         p.album_id, p.file_size, p.width, p.height,
+         p.album_id, p.file_size, p.width, p.height, p.mime_type,
+         p.storage_provider, p.drive_file_id, p.drive_category,
          COALESCE(pi.is_liked, false)    AS is_liked,
          COALESCE(pi.is_selected, false) AS is_selected,
          pi.selected_at
@@ -179,8 +182,406 @@ router.get("/clients/:id", async (req: Request, res: Response, next: NextFunctio
       [req.params.id]
     );
 
-    return res.json({ client, photos });
+    return res.json({
+      client,
+      photos: photos.map((p) =>
+        applyPhotoUrls(p as { id: string; storage_provider?: string | null }, "admin")
+      ),
+    });
   } catch (err) {
+    return next(err);
+  }
+});
+
+// ─── GOOGLE DRIVE FOLDERS & RESUMABLE UPLOADS (admin only) ───────────────────
+
+// GET /api/admin/clients/:id/drive/folders
+router.get("/clients/:id/drive/folders", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clientId = req.params.id;
+    if (!UUID_RE.test(clientId)) {
+      return res.status(400).json({ error: "Invalid client ID" });
+    }
+    const client = await queryOne(
+      "SELECT id FROM users WHERE id = $1 AND role = 'client'",
+      [clientId]
+    );
+    if (!client) return res.status(404).json({ error: "Client not found" });
+
+    const result = await getClientDriveFolders(clientId);
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POST /api/admin/clients/:id/drive/folders
+router.post("/clients/:id/drive/folders", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clientId = req.params.id;
+    if (!UUID_RE.test(clientId)) {
+      return res.status(400).json({ error: "Invalid client ID" });
+    }
+    const client = await queryOne<{
+      id: string;
+      name: string;
+      shoot_date: string | null;
+    }>(
+      `SELECT u.id, u.name,
+              (SELECT a.shoot_date::text FROM albums a
+               WHERE a.client_id = u.id AND a.shoot_date IS NOT NULL
+               ORDER BY a.shoot_date ASC LIMIT 1) AS shoot_date
+       FROM users u
+       WHERE u.id = $1 AND u.role = 'client'`,
+      [clientId]
+    );
+    if (!client) return res.status(404).json({ error: "Client not found" });
+
+    const weddingDate =
+      typeof req.body?.weddingDate === "string" && req.body.weddingDate.trim()
+        ? req.body.weddingDate.trim()
+        : client.shoot_date;
+
+    const result = await ensureClientDriveFolders(client.id, client.name, weddingDate);
+    return res.json(result);
+  } catch (err) {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode && statusCode >= 400 && statusCode < 600) {
+      return res.status(statusCode).json({
+        error: err instanceof Error ? err.message : "Failed to initialize Drive folders",
+      });
+    }
+    return next(err);
+  }
+});
+
+// POST /api/admin/clients/:id/uploads/init
+router.post("/clients/:id/uploads/init", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clientId = req.params.id;
+    if (!UUID_RE.test(clientId)) {
+      return res.status(400).json({ error: "Invalid client ID" });
+    }
+
+    const { filename, mimeType, fileSize, category, albumId } = req.body as {
+      filename?: unknown;
+      mimeType?: unknown;
+      fileSize?: unknown;
+      category?: unknown;
+      albumId?: unknown;
+    };
+
+    const safeFilename =
+      typeof filename === "string" ? filename.replace(/[\\/]+/g, "_").trim() : "";
+    if (!safeFilename) {
+      return res.status(400).json({ error: "filename is required" });
+    }
+    const safeMimeType = typeof mimeType === "string" ? mimeType.trim() : "";
+    if (!safeMimeType.startsWith("image/")) {
+      return res.status(400).json({ error: "Only image MIME types are allowed" });
+    }
+    const sizeNum = typeof fileSize === "number" ? fileSize : Number(fileSize);
+    if (!Number.isFinite(sizeNum) || sizeNum <= 0 || !Number.isInteger(sizeNum)) {
+      return res.status(400).json({ error: "fileSize must be a positive integer (bytes)" });
+    }
+    const rawCategory =
+      typeof category === "string" && category.trim() ? category.trim() : "Other";
+    if (!(UPLOAD_CATEGORIES as readonly string[]).includes(rawCategory)) {
+      return res.status(400).json({
+        error: `Invalid category. Must be one of: ${UPLOAD_CATEGORIES.join(", ")}`,
+      });
+    }
+
+    if (albumId !== undefined && albumId !== null && albumId !== "") {
+      if (typeof albumId !== "string" || !UUID_RE.test(albumId)) {
+        return res.status(400).json({ error: "Invalid albumId" });
+      }
+      const album = await queryOne<{ client_id: string }>(
+        "SELECT client_id FROM albums WHERE id = $1",
+        [albumId]
+      );
+      if (!album || album.client_id !== clientId) {
+        return res.status(400).json({ error: "Album folder does not belong to this client" });
+      }
+    }
+
+    const client = await queryOne<{
+      id: string;
+      name: string;
+      storage_quota_bytes: string;
+      storage_used_bytes: string;
+      shoot_date: string | null;
+    }>(
+      `SELECT u.id, u.name, u.storage_quota_bytes, u.storage_used_bytes,
+              (SELECT a.shoot_date::text FROM albums a
+               WHERE a.client_id = u.id AND a.shoot_date IS NOT NULL
+               ORDER BY a.shoot_date ASC LIMIT 1) AS shoot_date
+       FROM users u
+       WHERE u.id = $1 AND u.role = 'client' AND u.is_active = true`,
+      [clientId]
+    );
+    if (!client) {
+      return res.status(404).json({ error: "Client not found or inactive" });
+    }
+
+    const quota = BigInt(client.storage_quota_bytes);
+    const used = BigInt(client.storage_used_bytes);
+    const size = BigInt(sizeNum);
+    if (used + size > quota) {
+      return res.status(413).json({
+        error: "Client storage quota exceeded",
+        quota_bytes: client.storage_quota_bytes,
+        used_bytes: client.storage_used_bytes,
+      });
+    }
+
+    const folderResult = await ensureClientDriveFolders(
+      client.id,
+      client.name,
+      client.shoot_date
+    );
+    const driveFolderId = folderResult.folders[rawCategory];
+    if (!driveFolderId) {
+      return res.status(500).json({ error: `Missing Drive folder ID for category "${rawCategory}"` });
+    }
+
+    const origin =
+      typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    const uploadUrl = await createResumableUploadSession(
+      driveFolderId,
+      safeFilename,
+      safeMimeType,
+      sizeNum,
+      origin
+    );
+
+    return res.json({
+      uploadUrl,
+      driveFolderId,
+      category: rawCategory,
+    });
+  } catch (err) {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode && statusCode >= 400 && statusCode < 600) {
+      return res.status(statusCode).json({
+        error: err instanceof Error ? err.message : "Failed to initialize upload",
+      });
+    }
+    return next(err);
+  }
+});
+
+// POST /api/admin/clients/:id/uploads/complete
+router.post("/clients/:id/uploads/complete", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const clientId = req.params.id;
+    if (!UUID_RE.test(clientId)) {
+      return res.status(400).json({ error: "Invalid client ID" });
+    }
+
+    const adminId = req.user!.userId;
+    const {
+      driveFileId,
+      driveFolderId,
+      category,
+      albumId,
+      filename,
+      mimeType,
+      fileSize,
+      width,
+      height,
+    } = req.body as {
+      driveFileId?: unknown;
+      driveFolderId?: unknown;
+      category?: unknown;
+      albumId?: unknown;
+      filename?: unknown;
+      mimeType?: unknown;
+      fileSize?: unknown;
+      width?: unknown;
+      height?: unknown;
+    };
+
+    const safeFileId = typeof driveFileId === "string" ? driveFileId.trim() : "";
+    const safeFolderId = typeof driveFolderId === "string" ? driveFolderId.trim() : "";
+    const safeFilename =
+      typeof filename === "string" ? filename.replace(/[\\/]+/g, "_").trim() : "";
+    const safeMimeType = typeof mimeType === "string" ? mimeType.trim() : "";
+    const sizeNum = typeof fileSize === "number" ? fileSize : Number(fileSize);
+
+    if (!safeFileId || !safeFolderId || !safeFilename || !safeMimeType.startsWith("image/")) {
+      return res.status(400).json({
+        error: "driveFileId, driveFolderId, filename, and image mimeType are required",
+      });
+    }
+    if (!Number.isFinite(sizeNum) || sizeNum <= 0 || !Number.isInteger(sizeNum)) {
+      return res.status(400).json({ error: "fileSize must be a positive integer (bytes)" });
+    }
+    const rawCategory =
+      typeof category === "string" && category.trim() ? category.trim() : "Other";
+    if (!(UPLOAD_CATEGORIES as readonly string[]).includes(rawCategory)) {
+      return res.status(400).json({ error: "Invalid category" });
+    }
+
+    const validAlbumId =
+      typeof albumId === "string" && albumId.trim() ? albumId.trim() : null;
+    if (validAlbumId) {
+      if (!UUID_RE.test(validAlbumId)) {
+        return res.status(400).json({ error: "Invalid albumId" });
+      }
+      const album = await queryOne<{ client_id: string }>(
+        "SELECT client_id FROM albums WHERE id = $1",
+        [validAlbumId]
+      );
+      if (!album || album.client_id !== clientId) {
+        return res.status(400).json({ error: "Album folder does not belong to this client" });
+      }
+    }
+
+    // Confirm the client actually owns the target Drive folder mapping.
+    const folderMapping = await queryOne<{ drive_folder_id: string }>(
+      `SELECT drive_folder_id FROM client_drive_folders
+       WHERE client_id = $1 AND category = $2`,
+      [clientId, rawCategory]
+    );
+    if (!folderMapping || folderMapping.drive_folder_id !== safeFolderId) {
+      return res.status(400).json({ error: "driveFolderId does not match this client's category folder" });
+    }
+
+    // Idempotency: if this Drive file was already registered, return existing row.
+    const existing = await queryOne(
+      "SELECT * FROM photos WHERE drive_file_id = $1 AND client_id = $2",
+      [safeFileId, clientId]
+    );
+    if (existing) {
+      const clientRow = await queryOne<{
+        storage_quota_bytes: string;
+        storage_used_bytes: string;
+      }>(
+        "SELECT storage_quota_bytes, storage_used_bytes FROM users WHERE id = $1",
+        [clientId]
+      );
+      return res.json({
+        photo: applyPhotoUrls(
+          existing as { id: string; storage_provider?: string | null },
+          "admin"
+        ),
+        duplicate: true,
+        storage: {
+          quota_bytes: Number(clientRow?.storage_quota_bytes ?? 0),
+          used_bytes: Number(clientRow?.storage_used_bytes ?? 0),
+        },
+      });
+    }
+
+    // Read-only verification against Google Drive so size/location are authoritative.
+    let authoritativeSize = sizeNum;
+    let authoritativeMime = safeMimeType;
+    try {
+      const meta = await getDriveFileMetadata(safeFileId);
+      if (meta.trashed) {
+        return res.status(400).json({ error: "Uploaded file is in Google Drive Trash" });
+      }
+      if (meta.parents.length > 0 && !meta.parents.includes(safeFolderId)) {
+        return res.status(400).json({ error: "Uploaded file is not inside the expected client folder" });
+      }
+      if (meta.size && meta.size > 0) authoritativeSize = meta.size;
+      if (meta.mimeType && meta.mimeType.startsWith("image/")) authoritativeMime = meta.mimeType;
+    } catch (verifyErr) {
+      const msg = verifyErr instanceof Error ? verifyErr.message : "Could not verify uploaded Drive file";
+      return res.status(502).json({ error: msg });
+    }
+
+    const widthNum =
+      typeof width === "number" && Number.isInteger(width) && width > 0 ? width : null;
+    const heightNum =
+      typeof height === "number" && Number.isInteger(height) && height > 0 ? height : null;
+
+    const driveKey = `drive:${safeFileId}`;
+
+    const result = await withTransaction(async (tx) => {
+      const clientRow = await tx.queryOne<{
+        storage_quota_bytes: string;
+        storage_used_bytes: string;
+      }>(
+        "SELECT storage_quota_bytes, storage_used_bytes FROM users WHERE id = $1 AND role = 'client' FOR UPDATE",
+        [clientId]
+      );
+      if (!clientRow) {
+        throw Object.assign(new Error("Client not found"), { statusCode: 404 });
+      }
+
+      const quota = BigInt(clientRow.storage_quota_bytes);
+      const used = BigInt(clientRow.storage_used_bytes);
+      const size = BigInt(authoritativeSize);
+      if (used + size > quota) {
+        throw Object.assign(new Error("Client storage quota exceeded"), { statusCode: 413 });
+      }
+
+      const [photo] = await tx.query(
+        `INSERT INTO photos (
+           album_id, client_id, storage_provider,
+           drive_file_id, drive_folder_id, drive_category,
+           original_key, preview_key, thumbnail_key,
+           original_url, preview_url, thumbnail_url,
+           filename, mime_type, file_size, width, height, uploaded_by
+         )
+         VALUES ($1,$2,'google_drive',$3,$4,$5,$6,$6,$6,'','','',$7,$8,$9,$10,$11,$12)
+         RETURNING *`,
+        [
+          validAlbumId,
+          clientId,
+          safeFileId,
+          safeFolderId,
+          rawCategory,
+          driveKey,
+          safeFilename,
+          authoritativeMime,
+          authoritativeSize,
+          widthNum,
+          heightNum,
+          adminId,
+        ]
+      );
+
+      await tx.query(
+        `INSERT INTO client_photo_access (client_id, photo_id)
+         VALUES ($1, $2)
+         ON CONFLICT DO NOTHING`,
+        [clientId, (photo as { id: string }).id]
+      );
+
+      const [updatedUser] = await tx.query<{
+        storage_quota_bytes: string;
+        storage_used_bytes: string;
+      }>(
+        `UPDATE users
+         SET storage_used_bytes = storage_used_bytes + $1
+         WHERE id = $2
+         RETURNING storage_quota_bytes, storage_used_bytes`,
+        [authoritativeSize, clientId]
+      );
+
+      return {
+        photo: applyPhotoUrls(
+          photo as { id: string; storage_provider?: string | null },
+          "admin"
+        ),
+        storage: {
+          quota_bytes: Number(updatedUser.storage_quota_bytes),
+          used_bytes: Number(updatedUser.storage_used_bytes),
+        },
+      };
+    });
+
+    return res.status(201).json(result);
+  } catch (err) {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode && statusCode >= 400 && statusCode < 600) {
+      return res.status(statusCode).json({
+        error: err instanceof Error ? err.message : "Failed to complete upload",
+      });
+    }
     return next(err);
   }
 });
@@ -227,11 +628,12 @@ router.get("/clients/:id/selections", async (req: Request, res: Response, next: 
 
     if (!client) return res.status(404).json({ error: "Client not found" });
 
-    const selected = await query(
+    const selected = await query<Record<string, unknown>>(
       `SELECT
          p.id AS photo_id, p.filename, p.thumbnail_url, p.preview_url,
          p.original_url, p.original_key, p.width, p.height, p.file_size,
-         p.album_id, pi.selected_at, pi.updated_at
+         p.album_id, p.storage_provider, p.drive_file_id, p.mime_type,
+         pi.selected_at, pi.updated_at
        FROM photo_interactions pi
        INNER JOIN photos p ON p.id = pi.photo_id
        INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id AND cpa.client_id = $1
@@ -247,7 +649,9 @@ router.get("/clients/:id/selections", async (req: Request, res: Response, next: 
         total_photos: parseInt(client.total_photos),
         selected_count: selected.length,
       },
-      selected,
+      selected: selected.map((s) =>
+        applyPhotoUrls(s as { photo_id: string; storage_provider?: string | null }, "admin")
+      ),
     });
   } catch (err) {
     return next(err);
@@ -319,17 +723,26 @@ router.get("/clients/:id/download/:photoId", async (req: Request, res: Response,
     }
 
     const photo = await queryOne<{
+      storage_provider: string | null;
+      drive_file_id: string | null;
       original_key: string;
       original_url: string;
       filename: string;
     }>(
-      `SELECT p.original_key, p.original_url, p.filename
+      `SELECT p.storage_provider, p.drive_file_id, p.original_key, p.original_url, p.filename
        FROM photos p
        INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
        WHERE p.id = $1 AND cpa.client_id = $2`,
       [photoId, clientId]
     );
     if (!photo) return res.status(404).json({ error: "Photo not found" });
+
+    if (photo.storage_provider === "google_drive" && photo.drive_file_id) {
+      return res.json({
+        url: `/api/admin/photos/${photoId}/content?variant=original&download=1`,
+        filename: photo.filename,
+      });
+    }
 
     const url = await resolveDownloadUrl(photo.original_key, photo.original_url, 900);
     return res.json({ url, filename: photo.filename });
@@ -353,22 +766,24 @@ router.post("/clients/:id/selections/download", async (req: Request, res: Respon
     if (!client) return res.status(404).json({ error: "Client not found" });
 
     const { photoIds } = req.body as { photoIds?: unknown };
-    let photos: Array<{ original_key: string; original_url: string; filename: string }>;
+    let photos: ZipDownloadPhotoRow[];
 
     if (Array.isArray(photoIds) && photoIds.length > 0) {
       if (photoIds.some((id) => typeof id !== "string" || !UUID_RE.test(id))) {
         return res.status(400).json({ error: "Invalid photo ID in list" });
       }
-      photos = await query<{ original_key: string; original_url: string; filename: string }>(
-        `SELECT p.original_key, p.original_url, p.filename
+      photos = await query<ZipDownloadPhotoRow>(
+        `SELECT p.id, p.storage_provider, p.drive_file_id, p.mime_type,
+                p.original_key, p.original_url, p.filename
          FROM photos p
          INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
          WHERE p.id = ANY($1::uuid[]) AND cpa.client_id = $2`,
         [photoIds, clientId]
       );
     } else {
-      photos = await query<{ original_key: string; original_url: string; filename: string }>(
-        `SELECT p.original_key, p.original_url, p.filename
+      photos = await query<ZipDownloadPhotoRow>(
+        `SELECT p.id, p.storage_provider, p.drive_file_id, p.mime_type,
+                p.original_key, p.original_url, p.filename
          FROM photos p
          INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
          INNER JOIN photo_interactions pi ON pi.photo_id = p.id AND pi.client_id = $1
@@ -382,30 +797,10 @@ router.post("/clients/:id/selections/download", async (req: Request, res: Respon
       return res.status(400).json({ error: "No selected photos to download" });
     }
 
-    const safeClientSlug = client.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "client";
-    res.setHeader("Content-Type", "application/zip");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="${safeClientSlug}-album-selections.zip"`
-    );
-
-    const archive = archiver("zip", { zlib: { level: 6 } });
-    archive.pipe(res);
-
-    const seenNames = new Map<string, number>();
-    const { Readable } = await import("stream");
-    for (const photo of photos) {
-      const url = await resolveDownloadUrl(photo.original_key, photo.original_url, 300);
-      const response = await fetch(url);
-      if (response.ok && response.body) {
-        const nodeStream = Readable.fromWeb(
-          response.body as import("stream/web").ReadableStream
-        );
-        archive.append(nodeStream, { name: uniqueZipFilename(photo.filename, seenNames) });
-      }
-    }
-
-    await archive.finalize();
+    const safeClientSlug =
+      client.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") ||
+      "client";
+    await streamPhotosAsZip(req, res, photos, `${safeClientSlug}-album-selections.zip`);
     return res;
   } catch (err) {
     if (!res.headersSent) return next(err);
@@ -884,18 +1279,36 @@ router.delete("/photos/assign", async (req: Request, res: Response) => {
   return res.json({ removed: photo_ids.length });
 });
 
-// DELETE /api/admin/photos/:id  – hard-delete a photo + refund quota (admin only)
+// DELETE /api/admin/photos/:id  – hard-delete a photo (+ Drive file) + refund quota (admin only)
 router.delete("/photos/:id", async (req: Request, res: Response, next: NextFunction) => {
   try {
     if (!UUID_RE.test(req.params.id)) {
       return res.status(400).json({ error: "Invalid photo ID" });
     }
-    const deleted = await withTransaction(async (tx) => {
-      const photo = await tx.queryOne<{ client_id: string | null; file_size: number }>(
+
+    const existing = await queryOne<{
+      id: string;
+      client_id: string | null;
+      file_size: string | number;
+      storage_provider: string | null;
+      drive_file_id: string | null;
+    }>(
+      "SELECT id, client_id, file_size, storage_provider, drive_file_id FROM photos WHERE id = $1",
+      [req.params.id]
+    );
+    if (!existing) return res.status(404).json({ error: "Photo not found" });
+
+    // Remove the underlying private Google Drive file first (ignores 404 if already deleted).
+    if (existing.storage_provider === "google_drive" && existing.drive_file_id) {
+      await deleteDriveFile(existing.drive_file_id);
+    }
+
+    await withTransaction(async (tx) => {
+      const photo = await tx.queryOne<{ client_id: string | null; file_size: string | number }>(
         "SELECT client_id, file_size FROM photos WHERE id = $1",
         [req.params.id]
       );
-      if (!photo) return false;
+      if (!photo) return;
       if (photo.client_id) {
         await tx.query(
           "UPDATE users SET storage_used_bytes = GREATEST(0, storage_used_bytes - $1) WHERE id = $2",
@@ -903,11 +1316,128 @@ router.delete("/photos/:id", async (req: Request, res: Response, next: NextFunct
         );
       }
       await tx.query("DELETE FROM photos WHERE id = $1", [req.params.id]);
-      return true;
     });
-    if (!deleted) return res.status(404).json({ error: "Photo not found" });
+
     return res.json({ deleted: true });
   } catch (err) {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode && statusCode >= 400 && statusCode < 600) {
+      return res.status(statusCode).json({
+        error: err instanceof Error ? err.message : "Failed to delete photo",
+      });
+    }
+    return next(err);
+  }
+});
+
+// GET /api/admin/photos/:id/content?variant=thumbnail|preview|original&download=1
+// Private authenticated admin media proxy for Google Drive (and local-demo/S3 fallback).
+router.get("/photos/:id/content", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const photoId = req.params.id;
+    if (!UUID_RE.test(photoId)) {
+      return res.status(400).json({ error: "Invalid photo ID" });
+    }
+
+    const photo = await queryOne<{
+      id: string;
+      storage_provider: string | null;
+      drive_file_id: string | null;
+      mime_type: string | null;
+      filename: string;
+      original_key: string;
+      original_url: string;
+      preview_url: string;
+      thumbnail_url: string;
+    }>(
+      `SELECT id, storage_provider, drive_file_id, mime_type,
+              filename, original_key, original_url, preview_url, thumbnail_url
+       FROM photos
+       WHERE id = $1`,
+      [photoId]
+    );
+
+    if (!photo) {
+      return res.status(404).json({ error: "Photo not found" });
+    }
+
+    const variant = normalizeMediaVariant(req.query.variant);
+    const isDownload = req.query.download === "1";
+
+    if (photo.storage_provider === "google_drive" && photo.drive_file_id) {
+      const result = await getDriveFileStream(
+        photo.drive_file_id,
+        isDownload ? "original" : variant,
+        photo.mime_type || "image/jpeg"
+      );
+
+      setPrivateMediaHeaders(res, {
+        contentType: result.contentType,
+        contentLength: result.contentLength,
+        downloadFilename: isDownload ? photo.filename : undefined,
+      });
+
+      const stream = result.stream;
+      res.on("close", () => {
+        if ("destroy" in stream && typeof stream.destroy === "function") {
+          (stream as NodeJS.ReadableStream & { destroy: () => void }).destroy();
+        }
+      });
+      stream.on("error", (streamErr) => {
+        console.error("Admin Drive media stream error:", streamErr);
+        if (!res.headersSent) {
+          res.status(502).json({ error: "Failed to stream photograph from storage" });
+        } else {
+          res.end();
+        }
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    let targetUrl: string;
+    if (!isDownload && variant === "thumbnail" && /^https?:\/\//i.test(photo.thumbnail_url)) {
+      targetUrl = photo.thumbnail_url;
+    } else if (!isDownload && variant === "preview" && /^https?:\/\//i.test(photo.preview_url)) {
+      targetUrl = photo.preview_url;
+    } else {
+      targetUrl = await resolveDownloadUrl(photo.original_key, photo.original_url, 900);
+    }
+
+    const upstream = await fetch(targetUrl);
+    if (!upstream.ok || !upstream.body) {
+      return res.status(502).json({ error: "Failed to fetch photograph" });
+    }
+
+    const contentType =
+      upstream.headers.get("content-type") || photo.mime_type || "image/jpeg";
+    const lenHeader = upstream.headers.get("content-length");
+    const contentLength = lenHeader ? Number(lenHeader) : undefined;
+
+    setPrivateMediaHeaders(res, {
+      contentType,
+      contentLength: contentLength && Number.isFinite(contentLength) ? contentLength : undefined,
+      downloadFilename: isDownload ? photo.filename : undefined,
+    });
+
+    const { Readable } = await import("stream");
+    const nodeStream = Readable.fromWeb(
+      upstream.body as import("stream/web").ReadableStream
+    );
+    res.on("close", () => nodeStream.destroy());
+    nodeStream.on("error", () => {
+      if (!res.headersSent) res.status(502).json({ error: "Failed to stream photograph" });
+      else res.end();
+    });
+    nodeStream.pipe(res);
+    return;
+  } catch (err) {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode && statusCode >= 400 && statusCode < 600) {
+      return res.status(statusCode).json({
+        error: err instanceof Error ? err.message : "Failed to load photograph",
+      });
+    }
     return next(err);
   }
 });
@@ -919,7 +1449,7 @@ router.get("/photos", async (req: Request, res: Response, next: NextFunction) =>
     const limit = Math.min(100, parseInt(req.query.limit as string) || 48);
     const offset = (page - 1) * limit;
 
-    const photos = await query(
+    const photos = await query<Record<string, unknown>>(
       `SELECT p.*, u.name AS uploader_name,
               COUNT(cpa.client_id) AS assigned_clients
        FROM photos p
@@ -930,7 +1460,11 @@ router.get("/photos", async (req: Request, res: Response, next: NextFunction) =>
        LIMIT $1 OFFSET $2`,
       [limit, offset]
     );
-    return res.json(photos);
+    return res.json(
+      photos.map((p) =>
+        applyPhotoUrls(p as { id: string; storage_provider?: string | null }, "admin")
+      )
+    );
   } catch (err) {
     return next(err);
   }
@@ -939,12 +1473,12 @@ router.get("/photos", async (req: Request, res: Response, next: NextFunction) =>
 // GET /api/admin/selections  – all client selected photos
 router.get("/selections", async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const selections = await query(
+    const selections = await query<Record<string, unknown>>(
       `SELECT
          u.id AS client_id, u.name AS client_name, u.email AS client_email,
          u.selections_locked, u.last_selection_updated_at,
          p.id AS photo_id, p.filename, p.thumbnail_url, p.preview_url, p.original_url,
-         p.original_key,
+         p.original_key, p.storage_provider, p.drive_file_id, p.mime_type,
          COALESCE(pi.selected_at, pi.updated_at) AS selected_at
        FROM photo_interactions pi
        INNER JOIN users u  ON u.id = pi.client_id
@@ -952,7 +1486,11 @@ router.get("/selections", async (_req: Request, res: Response, next: NextFunctio
        WHERE pi.is_selected = true
        ORDER BY u.name, COALESCE(pi.selected_at, pi.updated_at) DESC`
     );
-    return res.json(selections);
+    return res.json(
+      selections.map((s) =>
+        applyPhotoUrls(s as { photo_id: string; storage_provider?: string | null }, "admin")
+      )
+    );
   } catch (err) {
     return next(err);
   }

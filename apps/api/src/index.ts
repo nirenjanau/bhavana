@@ -12,7 +12,13 @@ import galleryRouter from "./routes/gallery";
 import adminRouter from "./routes/admin";
 import portfolioRouter from "./routes/portfolio";
 import contactRouter from "./routes/contact";
-import { ensureAdminUser, ensureSelectionSchema } from "./db/bootstrap";
+import googleDriveRouter from "./routes/googleDrive";
+import {
+  ensureAdminUser,
+  ensureGoogleDriveSchema,
+  ensureGoogleDriveStorageSchema,
+  ensureSelectionSchema,
+} from "./db/bootstrap";
 
 const app = express();
 const PORT = process.env.PORT ?? 4000;
@@ -53,6 +59,7 @@ app.use(limiter);
 // ─── Routes ────────────────────────────────────────────────────────────────
 app.use("/api/auth", authLimiter, authRouter);
 app.use("/api/gallery", galleryRouter);
+app.use("/api/admin/drive", googleDriveRouter);
 app.use("/api/admin", adminRouter);
 app.use("/api/portfolio", portfolioRouter);
 app.use("/api/contact", contactRouter);
@@ -82,6 +89,16 @@ app.listen(PORT, async () => {
     await ensureSelectionSchema();
   } catch (err) {
     console.error("Selection schema bootstrap failed:", err);
+  }
+  try {
+    await ensureGoogleDriveSchema();
+  } catch (err) {
+    console.error("Google Drive OAuth schema bootstrap failed:", err);
+  }
+  try {
+    await ensureGoogleDriveStorageSchema();
+  } catch (err) {
+    console.error("Google Drive storage schema bootstrap failed:", err);
   }
   try {
     await ensureAdminUser();

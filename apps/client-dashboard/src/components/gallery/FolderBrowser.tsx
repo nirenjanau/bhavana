@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import useSWR from "swr";
 import toast from "react-hot-toast";
 import { ChevronRight, Folder as FolderIcon, Home } from "lucide-react";
@@ -8,8 +8,10 @@ import type { TreeResponse, Photo } from "@/types";
 import PhotoCard from "./PhotoCard";
 import PhotoLightbox from "./PhotoLightbox";
 import { toggleSelect, getDownloadUrl, ApiError } from "@/lib/api";
+import { resolveMediaUrl } from "@/lib/media";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
+const FOLDER_PAGE_LIMIT = 60;
 
 function fetcher([url, token]: [string, string]) {
   return fetch(url, { headers: { Authorization: `Bearer ${token}` } }).then((r) => {
@@ -42,10 +44,16 @@ export default function FolderBrowser({
   refreshKey = 0,
 }: Props) {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [page, setPage] = useState(1);
+
+  useEffect(() => {
+    setPage(1);
+    setLightboxIndex(null);
+  }, [folderId]);
 
   const key = folderId
-    ? `${API_URL}/api/gallery/tree?parent_id=${folderId}&limit=120&_r=${refreshKey}`
-    : `${API_URL}/api/gallery/tree?limit=120&_r=${refreshKey}`;
+    ? `${API_URL}/api/gallery/tree?parent_id=${folderId}&page=${page}&limit=${FOLDER_PAGE_LIMIT}&_r=${refreshKey}`
+    : `${API_URL}/api/gallery/tree?page=${page}&limit=${FOLDER_PAGE_LIMIT}&_r=${refreshKey}`;
 
   const { data, mutate } = useSWR<TreeResponse>(
     [key, token],
@@ -93,10 +101,13 @@ export default function FolderBrowser({
     async (photo: Photo) => {
       try {
         const { url, filename } = await getDownloadUrl(photo.id, token);
+        const resolvedUrl = resolveMediaUrl(url);
         const a = document.createElement("a");
-        a.href = url;
+        a.href = resolvedUrl;
         a.download = filename;
-        a.target = "_blank";
+        if (/^https?:\/\//i.test(resolvedUrl)) {
+          a.target = "_blank";
+        }
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -111,6 +122,7 @@ export default function FolderBrowser({
   const breadcrumb = data?.breadcrumb ?? [];
   const folders = data?.folders ?? [];
   const photos = data?.photos ?? [];
+  const pagination = data?.pagination;
 
   return (
     <div>
@@ -204,6 +216,36 @@ export default function FolderBrowser({
               />
             ))}
           </div>
+
+          {pagination && pagination.pages > 1 && (
+            <div className="flex items-center justify-center gap-2 mt-10">
+              <button
+                type="button"
+                onClick={() => {
+                  setLightboxIndex(null);
+                  setPage((p) => Math.max(1, p - 1));
+                }}
+                disabled={page === 1}
+                className="px-4 py-2 text-xs tracking-widest uppercase border border-stone-200 text-stone-500 hover:border-stone-900 hover:text-stone-900 transition-colors disabled:opacity-30"
+              >
+                Previous
+              </button>
+              <span className="text-stone-400 text-xs px-4">
+                {page} / {pagination.pages} ({pagination.total.toLocaleString()} photos)
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setLightboxIndex(null);
+                  setPage((p) => Math.min(pagination.pages, p + 1));
+                }}
+                disabled={page === pagination.pages}
+                className="px-4 py-2 text-xs tracking-widest uppercase border border-stone-200 text-stone-500 hover:border-stone-900 hover:text-stone-900 transition-colors disabled:opacity-30"
+              >
+                Next
+              </button>
+            </div>
+          )}
         </section>
       ) : (
         folders.length === 0 &&

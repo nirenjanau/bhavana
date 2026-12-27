@@ -5,6 +5,7 @@ import { Heart, Download, ZoomIn, ImageOff, Check, Lock } from "lucide-react";
 import { useState } from "react";
 import type { Photo } from "@/types";
 import { formatTimestamp } from "@/lib/api";
+import { resolveMediaUrl } from "@/lib/media";
 
 interface Props {
   photo: Photo;
@@ -30,6 +31,7 @@ export default function PhotoCard({
   showSelectedMeta = false,
 }: Props) {
   const [imgError, setImgError] = useState(false);
+  const thumbSrc = resolveMediaUrl(photo.thumbnail_url);
 
   const handleCardClick = () => {
     if (multiSelectMode && onToggleCheck) {
@@ -54,7 +56,7 @@ export default function PhotoCard({
         className="relative aspect-square cursor-pointer"
       >
         {/* Thumbnail */}
-        {imgError ? (
+        {imgError || !thumbSrc ? (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-stone-400">
             <ImageOff size={24} />
             <span className="text-xs text-center px-2 truncate max-w-full">
@@ -63,7 +65,7 @@ export default function PhotoCard({
           </div>
         ) : (
           <Image
-            src={photo.thumbnail_url}
+            src={thumbSrc}
             alt={photo.filename}
             fill
             className={`object-cover transition-transform duration-500 ${

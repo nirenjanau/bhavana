@@ -1,6 +1,11 @@
 import type {
   AdminClientSelectionsResponse,
+  ClientDriveFoldersResponse,
+  DriveUploadCategory,
+  DriveUploadCompleteResponse,
+  DriveUploadInitResponse,
   Folder,
+  GoogleDriveStatusResponse,
   StorageUsage,
 } from "@/types";
 
@@ -264,6 +269,151 @@ export async function exportAdminClientSelections(
     throw new ApiError((err as { error?: string }).error ?? "Export failed", res.status);
   }
   return res.blob();
+}
+
+// ─── Admin: Google Drive OAuth storage connection ─────────────────────────────
+
+export function getGoogleDriveStatus(token: string) {
+  return apiFetch<GoogleDriveStatusResponse>(
+    `/api/admin/drive/status`,
+    token
+  );
+}
+
+export function startGoogleDriveConnect(token: string) {
+  return apiFetch<{ authUrl: string }>(
+    `/api/admin/drive/auth`,
+    token
+  );
+}
+
+export function verifyGoogleDriveConnection(token: string) {
+  return apiFetch<GoogleDriveStatusResponse>(
+    `/api/admin/drive/status`,
+    token
+  );
+}
+
+export function disconnectGoogleDrive(token: string) {
+  return apiFetch<GoogleDriveStatusResponse>(
+    `/api/admin/drive/disconnect`,
+    token,
+    { method: "POST" }
+  );
+}
+
+// ─── Admin: Client Google Drive folders & resumable uploads ───────────────────
+
+export function getClientDriveFolders(token: string, clientId: string) {
+  return apiFetch<ClientDriveFoldersResponse>(
+    `/api/admin/clients/${clientId}/drive/folders`,
+    token
+  );
+}
+
+export function initClientDriveFolders(
+  token: string,
+  clientId: string,
+  weddingDate?: string
+) {
+  return apiFetch<ClientDriveFoldersResponse>(
+    `/api/admin/clients/${clientId}/drive/folders`,
+    token,
+    {
+      method: "POST",
+      body: JSON.stringify(weddingDate ? { weddingDate } : {}),
+    }
+  );
+}
+
+export function initDriveUpload(
+  token: string,
+  clientId: string,
+  payload: {
+    filename: string;
+    mimeType: string;
+    fileSize: number;
+    category: DriveUploadCategory;
+    albumId?: string | null;
+  }
+) {
+  return apiFetch<DriveUploadInitResponse>(
+    `/api/admin/clients/${clientId}/uploads/init`,
+    token,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function completeDriveUpload(
+  token: string,
+  clientId: string,
+  payload: {
+    driveFileId: string;
+    driveFolderId: string;
+    category: DriveUploadCategory;
+    albumId?: string | null;
+    filename: string;
+    mimeType: string;
+    fileSize: number;
+    width?: number;
+    height?: number;
+  }
+) {
+  return apiFetch<DriveUploadCompleteResponse>(
+    `/api/admin/clients/${clientId}/uploads/complete`,
+    token,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+/**
+ * Uploads raw file bytes directly to a Google Drive resumable upload session URL
+ * using XMLHttpRequest for accurate per-file upload progress tracking.
+ * Resolves with the created Google Drive file ID.
+ */
+export function uploadFileToDriveResumable(
+  uploadUrl: string,
+  file: File,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", uploadUrl, true);
+    xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        onProgress(evt.loaded, evt.total);
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const parsed = JSON.parse(xhr.responseText) as { id?: string };
+          if (!parsed.id) {
+            reject(new Error("Google Drive did not return a file ID"));
+            return;
+          }
+          resolve(parsed.id);
+        } catch {
+          reject(new Error("Invalid response from Google Drive upload"));
+        }
+      } else {
+        reject(new Error(`Google Drive upload failed (HTTP ${xhr.status})`));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error("Network error during Drive upload"));
+    xhr.onabort = () => reject(new Error("Upload aborted"));
+    xhr.send(file);
+  });
 }
 
 // ─── Formatting helpers ───────────────────────────────────────────────────────

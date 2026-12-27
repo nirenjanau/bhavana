@@ -30,6 +30,7 @@ import {
   formatTimestamp,
   ApiError,
 } from "@/lib/api";
+import { resolveMediaUrl } from "@/lib/media";
 
 type View = "folders" | "all" | "selected";
 
@@ -211,10 +212,13 @@ export default function GalleryClient({ userName, token }: Props) {
     async (photo: Photo) => {
       try {
         const { url, filename } = await getDownloadUrl(photo.id, token);
+        const resolvedUrl = resolveMediaUrl(url);
         const a = document.createElement("a");
-        a.href = url;
+        a.href = resolvedUrl;
         a.download = filename;
-        a.target = "_blank";
+        if (/^https?:\/\//i.test(resolvedUrl)) {
+          a.target = "_blank";
+        }
         document.body.appendChild(a);
         a.click();
         a.remove();
