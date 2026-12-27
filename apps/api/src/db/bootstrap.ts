@@ -52,6 +52,115 @@ export async function ensureSelectionSchema(): Promise<void> {
 }
 
 /**
+ * Ensures the tables from migration 003_google_drive_oauth.sql exist on startup.
+ */
+export async function ensureGoogleDriveSchema(): Promise<void> {
+  await query(`
+    CREATE TABLE IF NOT EXISTS oauth_states (
+      state          TEXT PRIMARY KEY,
+      provider       TEXT NOT NULL,
+      admin_user_id  UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      code_verifier  TEXT NOT NULL,
+      redirect_after TEXT NOT NULL,
+      expires_at     TIMESTAMPTZ NOT NULL,
+      created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  await query(`
+    CREATE INDEX IF NOT EXISTS idx_oauth_states_expires
+      ON oauth_states(expires_at)
+  `);
+
+  await query(`
+    CREATE TABLE IF NOT EXISTS drive_connections (
+      singleton_key              TEXT PRIMARY KEY DEFAULT 'primary',
+      status                     TEXT NOT NULL DEFAULT 'disconnected'
+                                 CHECK (status IN ('connected', 'disconnected', 'error')),
+      google_email               TEXT,
+      google_display_name        TEXT,
+      google_photo_url           TEXT,
+      scopes                     TEXT,
+      access_token_encrypted     TEXT,
+      refresh_token_encrypted    TEXT,
+      token_expiry_date          TIMESTAMPTZ,
+      quota_limit_bytes          BIGINT,
+      quota_usage_bytes          BIGINT,
+      quota_usage_in_drive_bytes BIGINT,
+      quota_usage_in_trash_bytes BIGINT,
+      last_error                 TEXT,
+      connected_by               UUID REFERENCES users(id) ON DELETE SET NULL,
+      connected_at               TIMESTAMPTZ,
+      last_verified_at           TIMESTAMPTZ,
+      disconnected_at            TIMESTAMPTZ,
+      updated_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  console.log("✓ Google Drive OAuth schema ready");
+}
+
+/**
+ * Ensures the table and additive columns from migration 004_google_drive_storage.sql
+ * exist on startup. Strictly non-destructive.
+ */
+export async function ensureGoogleDriveStorageSchema(): Promise<void> {
+  await query(`
+    CREATE TABLE IF NOT EXISTS client_drive_folders (
+      id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      client_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      category        TEXT NOT NULL
+                      CHECK (category IN (
+                        'root',
+                        'Traditional',
+                        'Candid',
+                        'Camera 1',
+                        'Camera 2',
+                        'Drone',
+                        'Selected Photos',
+                        'Other'
+                      )),
+      drive_folder_id TEXT NOT NULL,
+      created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (client_id, category)
+    )
+  `);
+
+  await query(`
+    CREATE INDEX IF NOT EXISTS idx_cdf_client_id
+      ON client_drive_folders(client_id)
+  `);
+
+  await query(`
+    ALTER TABLE photos
+      ADD COLUMN IF NOT EXISTS storage_provider        TEXT NOT NULL DEFAULT 'local-demo',
+      ADD COLUMN IF NOT EXISTS drive_file_id           TEXT,
+      ADD COLUMN IF NOT EXISTS drive_folder_id         TEXT,
+      ADD COLUMN IF NOT EXISTS drive_category          TEXT,
+      ADD COLUMN IF NOT EXISTS drive_preview_file_id   TEXT,
+      ADD COLUMN IF NOT EXISTS drive_thumbnail_file_id TEXT
+  `);
+
+  await query(`
+    CREATE INDEX IF NOT EXISTS idx_photos_drive_file_id
+      ON photos(drive_file_id)
+      WHERE drive_file_id IS NOT NULL
+  `);
+
+  await query(`
+    CREATE INDEX IF NOT EXISTS idx_photos_storage_provider
+      ON photos(storage_provider)
+  `);
+
+  await query(`
+    ALTER TABLE albums
+      ADD COLUMN IF NOT EXISTS drive_folder_id TEXT
+  `);
+
+  console.log("✓ Google Drive storage schema ready");
+}
+
+/**
  * Ensures the admin account exists and its password matches ADMIN_PASSWORD.
  * Only rewrites the hash when verification fails, so manual DB edits are preserved
  * until the env password changes.

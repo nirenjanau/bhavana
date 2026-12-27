@@ -1,8 +1,14 @@
 import { Router, Request, Response, NextFunction } from "express";
-import archiver from "archiver";
 import { requireClientOrAdmin } from "../middleware/auth";
 import { query, queryOne, withTransaction } from "../db/client";
 import { resolveDownloadUrl } from "../utils/s3";
+import { getDriveFileStream } from "../services/googleDriveStorage";
+import {
+  applyPhotoUrls,
+  normalizeMediaVariant,
+  setPrivateMediaHeaders,
+} from "../utils/photoUrls";
+import { streamPhotosAsZip, type ZipDownloadPhotoRow } from "../utils/zipStream";
 
 const router = Router();
 router.use(requireClientOrAdmin);
@@ -20,6 +26,9 @@ interface Photo {
   filename: string;
   width: number;
   height: number;
+  storage_provider?: string;
+  drive_file_id?: string | null;
+  mime_type?: string | null;
   is_liked: boolean;
   is_selected: boolean;
   selected_at: string | null;
@@ -31,18 +40,6 @@ async function isClientSelectionLocked(clientId: string): Promise<boolean> {
     [clientId]
   );
   return Boolean(row?.selections_locked);
-}
-
-function uniqueZipFilename(rawName: string, seen: Map<string, number>): string {
-  const safeName = rawName.replace(/[\\/]/g, "_").trim() || "photo";
-  const count = seen.get(safeName) ?? 0;
-  seen.set(safeName, count + 1);
-  if (count === 0) return safeName;
-  const dotIdx = safeName.lastIndexOf(".");
-  if (dotIdx > 0) {
-    return `${safeName.slice(0, dotIdx)} (${count})${safeName.slice(dotIdx)}`;
-  }
-  return `${safeName} (${count})`;
 }
 
 // GET /api/gallery?filter=all|liked|selected&page=1&limit=24
@@ -74,6 +71,9 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
          p.filename,
          p.width,
          p.height,
+         p.storage_provider,
+         p.drive_file_id,
+         p.mime_type,
          COALESCE(pi.is_liked, false)    AS is_liked,
          COALESCE(pi.is_selected, false) AS is_selected,
          pi.selected_at
@@ -95,7 +95,7 @@ router.get("/", async (req: Request, res: Response, next: NextFunction) => {
     );
 
     return res.json({
-      photos,
+      photos: photos.map((p) => applyPhotoUrls(p, "gallery")),
       pagination: {
         page,
         limit,
@@ -184,6 +184,7 @@ router.get("/tree", async (req: Request, res: Response, next: NextFunction) => {
          p.id,
          p.thumbnail_url, p.preview_url, p.original_url, p.original_key,
          p.filename, p.width, p.height,
+         p.storage_provider, p.drive_file_id, p.mime_type,
          COALESCE(pi.is_liked, false)    AS is_liked,
          COALESCE(pi.is_selected, false) AS is_selected,
          pi.selected_at
@@ -207,7 +208,7 @@ router.get("/tree", async (req: Request, res: Response, next: NextFunction) => {
       current,
       breadcrumb,
       folders,
-      photos,
+      photos: photos.map((p) => applyPhotoUrls(p, "gallery")),
       pagination: {
         page,
         limit,
@@ -388,6 +389,128 @@ router.post("/photos/:id/select", async (req: Request, res: Response, next: Next
   }
 });
 
+// GET /api/gallery/photos/:id/content?variant=thumbnail|preview|original&download=1
+// Private authenticated media proxy. Verifies client_photo_access (admins allowed).
+router.get("/photos/:id/content", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const photoId = req.params.id;
+    if (!UUID_RE.test(photoId)) {
+      return res.status(400).json({ error: "Invalid photo ID" });
+    }
+
+    const isAdmin = req.user!.role === "admin";
+    const clientId = req.user!.userId;
+
+    const photo = await queryOne<{
+      id: string;
+      storage_provider: string | null;
+      drive_file_id: string | null;
+      mime_type: string | null;
+      filename: string;
+      original_key: string;
+      original_url: string;
+      preview_url: string;
+      thumbnail_url: string;
+    }>(
+      isAdmin
+        ? `SELECT p.id, p.storage_provider, p.drive_file_id, p.mime_type,
+                  p.filename, p.original_key, p.original_url, p.preview_url, p.thumbnail_url
+           FROM photos p
+           WHERE p.id = $1`
+        : `SELECT p.id, p.storage_provider, p.drive_file_id, p.mime_type,
+                  p.filename, p.original_key, p.original_url, p.preview_url, p.thumbnail_url
+           FROM photos p
+           INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
+           WHERE p.id = $1 AND cpa.client_id = $2`,
+      isAdmin ? [photoId] : [photoId, clientId]
+    );
+
+    if (!photo) {
+      return res.status(404).json({ error: "Photo not found" });
+    }
+
+    const variant = normalizeMediaVariant(req.query.variant);
+    const isDownload = req.query.download === "1";
+
+    if (photo.storage_provider === "google_drive" && photo.drive_file_id) {
+      const result = await getDriveFileStream(
+        photo.drive_file_id,
+        isDownload ? "original" : variant,
+        photo.mime_type || "image/jpeg"
+      );
+
+      setPrivateMediaHeaders(res, {
+        contentType: result.contentType,
+        contentLength: result.contentLength,
+        downloadFilename: isDownload ? photo.filename : undefined,
+      });
+
+      const stream = result.stream;
+      res.on("close", () => {
+        if ("destroy" in stream && typeof stream.destroy === "function") {
+          (stream as NodeJS.ReadableStream & { destroy: () => void }).destroy();
+        }
+      });
+      stream.on("error", (streamErr) => {
+        console.error("Drive media stream error:", streamErr);
+        if (!res.headersSent) {
+          res.status(502).json({ error: "Failed to stream photograph from storage" });
+        } else {
+          res.end();
+        }
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    // Fallback for local-demo / S3 rows so the endpoint works consistently.
+    let targetUrl: string;
+    if (!isDownload && variant === "thumbnail" && /^https?:\/\//i.test(photo.thumbnail_url)) {
+      targetUrl = photo.thumbnail_url;
+    } else if (!isDownload && variant === "preview" && /^https?:\/\//i.test(photo.preview_url)) {
+      targetUrl = photo.preview_url;
+    } else {
+      targetUrl = await resolveDownloadUrl(photo.original_key, photo.original_url, 900);
+    }
+
+    const upstream = await fetch(targetUrl);
+    if (!upstream.ok || !upstream.body) {
+      return res.status(502).json({ error: "Failed to fetch photograph" });
+    }
+
+    const contentType =
+      upstream.headers.get("content-type") || photo.mime_type || "image/jpeg";
+    const lenHeader = upstream.headers.get("content-length");
+    const contentLength = lenHeader ? Number(lenHeader) : undefined;
+
+    setPrivateMediaHeaders(res, {
+      contentType,
+      contentLength: contentLength && Number.isFinite(contentLength) ? contentLength : undefined,
+      downloadFilename: isDownload ? photo.filename : undefined,
+    });
+
+    const { Readable } = await import("stream");
+    const nodeStream = Readable.fromWeb(
+      upstream.body as import("stream/web").ReadableStream
+    );
+    res.on("close", () => nodeStream.destroy());
+    nodeStream.on("error", () => {
+      if (!res.headersSent) res.status(502).json({ error: "Failed to stream photograph" });
+      else res.end();
+    });
+    nodeStream.pipe(res);
+    return;
+  } catch (err) {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode && statusCode >= 400 && statusCode < 600) {
+      return res.status(statusCode).json({
+        error: err instanceof Error ? err.message : "Failed to load photograph",
+      });
+    }
+    return next(err);
+  }
+});
+
 // GET /api/gallery/download/:id
 router.get("/download/:id", async (req: Request, res: Response, next: NextFunction) => {
   try {
@@ -398,17 +521,26 @@ router.get("/download/:id", async (req: Request, res: Response, next: NextFuncti
     }
 
     const photo = await queryOne<{
+      storage_provider: string | null;
+      drive_file_id: string | null;
       original_key: string;
       original_url: string;
       filename: string;
     }>(
-      `SELECT p.original_key, p.original_url, p.filename
+      `SELECT p.storage_provider, p.drive_file_id, p.original_key, p.original_url, p.filename
        FROM photos p
        INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
        WHERE p.id = $1 AND cpa.client_id = $2`,
       [photoId, clientId]
     );
     if (!photo) return res.status(404).json({ error: "Photo not found" });
+
+    if (photo.storage_provider === "google_drive" && photo.drive_file_id) {
+      return res.json({
+        url: `/api/gallery/photos/${photoId}/content?variant=original&download=1`,
+        filename: photo.filename,
+      });
+    }
 
     const url = await resolveDownloadUrl(photo.original_key, photo.original_url, 900);
     return res.json({ url, filename: photo.filename });
@@ -423,22 +555,24 @@ router.post("/download/bulk", async (req: Request, res: Response, next: NextFunc
     const clientId = req.user!.userId;
     const { photoIds } = req.body as { photoIds?: unknown };
 
-    let photos: Array<{ original_key: string; original_url: string; filename: string }>;
+    let photos: ZipDownloadPhotoRow[];
 
     if (Array.isArray(photoIds) && photoIds.length > 0) {
       if (photoIds.some((id) => typeof id !== "string" || !UUID_RE.test(id))) {
         return res.status(400).json({ error: "Invalid photo ID in list" });
       }
-      photos = await query<{ original_key: string; original_url: string; filename: string }>(
-        `SELECT p.original_key, p.original_url, p.filename
+      photos = await query<ZipDownloadPhotoRow>(
+        `SELECT p.id, p.storage_provider, p.drive_file_id, p.mime_type,
+                p.original_key, p.original_url, p.filename
          FROM photos p
          INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
          WHERE p.id = ANY($1::uuid[]) AND cpa.client_id = $2`,
         [photoIds, clientId]
       );
     } else {
-      photos = await query<{ original_key: string; original_url: string; filename: string }>(
-        `SELECT p.original_key, p.original_url, p.filename
+      photos = await query<ZipDownloadPhotoRow>(
+        `SELECT p.id, p.storage_provider, p.drive_file_id, p.mime_type,
+                p.original_key, p.original_url, p.filename
          FROM photos p
          INNER JOIN client_photo_access cpa ON cpa.photo_id = p.id
          INNER JOIN photo_interactions pi ON pi.photo_id = p.id AND pi.client_id = $1
@@ -452,29 +586,7 @@ router.post("/download/bulk", async (req: Request, res: Response, next: NextFunc
       return res.status(400).json({ error: "No photos to download" });
     }
 
-    res.setHeader("Content-Type", "application/zip");
-    res.setHeader(
-      "Content-Disposition",
-      'attachment; filename="bhavana-album-selections.zip"'
-    );
-
-    const archive = archiver("zip", { zlib: { level: 6 } });
-    archive.pipe(res);
-
-    const seenNames = new Map<string, number>();
-    const { Readable } = await import("stream");
-    for (const photo of photos) {
-      const url = await resolveDownloadUrl(photo.original_key, photo.original_url, 300);
-      const response = await fetch(url);
-      if (response.ok && response.body) {
-        const nodeStream = Readable.fromWeb(
-          response.body as import("stream/web").ReadableStream
-        );
-        archive.append(nodeStream, { name: uniqueZipFilename(photo.filename, seenNames) });
-      }
-    }
-
-    await archive.finalize();
+    await streamPhotosAsZip(req, res, photos, "bhavana-album-selections.zip");
     return res;
   } catch (err) {
     if (!res.headersSent) return next(err);

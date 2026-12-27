@@ -20,19 +20,24 @@ import {
   AlertCircle,
   Lock,
   Unlock,
+  FolderCheck,
 } from "lucide-react";
-import type { Client, Folder, StorageUsage } from "@/types";
+import type { Client, ClientDriveFoldersResponse, Folder, StorageUsage } from "@/types";
 import ConfirmDialog from "@/components/ConfirmDialog";
+import DriveUploadPanel from "@/components/admin/DriveUploadPanel";
 import {
   createFolder,
   deleteAdminPhoto,
   deleteFolder,
+  getClientDriveFolders,
+  initClientDriveFolders,
   renameFolder,
   formatBytes,
   setClientSelectionLock,
   updateClient,
 } from "@/lib/api";
 import { compressImage } from "@/lib/compress";
+import { resolveMediaUrl } from "@/lib/media";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 
@@ -78,10 +83,12 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
     fetcher
   );
 
-  // Client-scoped photo list (we reuse the admin photos endpoint filtered by
-  // album_id via the gallery tree view through the /api/gallery route would
-  // require the admin to have access; instead fetch this client's photos in
-  // the current folder via /api/admin/clients/:id).
+  const { data: driveFolders, mutate: mutateDriveFolders } = useSWR<ClientDriveFoldersResponse>(
+    [`client-drive-folders`, clientId, token],
+    () => getClientDriveFolders(token, clientId)
+  );
+
+  // Client-scoped photo list fetched via /api/admin/clients/:id.
   const { data: detail, mutate: mutateDetail } = useSWR<{
     photos: Array<{
       id: string;
@@ -89,6 +96,9 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
       thumbnail_url: string;
       album_id: string | null;
       file_size: number;
+      storage_provider?: string;
+      drive_file_id?: string | null;
+      drive_category?: string | null;
       is_selected: boolean;
       is_liked: boolean;
     }>;
@@ -112,6 +122,7 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
   >([]);
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [initingDriveFolders, setInitingDriveFolders] = useState(false);
   const [lockConfirmOpen, setLockConfirmOpen] = useState(false);
   const [lockBusy, setLockBusy] = useState(false);
   const [deletePhotoTarget, setDeletePhotoTarget] = useState<{
@@ -126,6 +137,21 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
   const usedBytes = Number(client?.storage_used_bytes ?? storage?.used_bytes ?? 0);
   const pct = quotaBytes > 0 ? Math.min(100, Math.round((usedBytes / quotaBytes) * 100)) : 0;
   const remainingBytes = Math.max(0, quotaBytes - usedBytes);
+
+  const handleInitDriveFolders = async () => {
+    setInitingDriveFolders(true);
+    try {
+      const result = await initClientDriveFolders(token, clientId);
+      await mutateDriveFolders(result, false);
+      toast.success("Google Drive folders initialized");
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to initialize Google Drive folders"
+      );
+    } finally {
+      setInitingDriveFolders(false);
+    }
+  };
 
   // ─── Handlers ────────────────────────────────────────────────────────────
   const handleCreateFolder = async () => {
@@ -487,7 +513,28 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
             className="flex items-center gap-2 bg-stone-900 text-white text-xs tracking-widest uppercase px-4 py-2.5 hover:bg-stone-700"
           >
             <Upload size={14} />
-            Upload to this folder
+            Upload (Legacy S3)
+          </button>
+          <button
+            type="button"
+            disabled={initingDriveFolders}
+            onClick={() => void handleInitDriveFolders()}
+            className={`flex items-center gap-2 text-xs tracking-widest uppercase px-4 py-2.5 border transition-colors disabled:opacity-50 ${
+              driveFolders?.initialized
+                ? "bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100"
+                : "bg-white border-stone-300 text-stone-900 hover:bg-stone-100"
+            }`}
+          >
+            {driveFolders?.initialized ? (
+              <FolderCheck size={14} />
+            ) : (
+              <HardDrive size={14} />
+            )}
+            {initingDriveFolders
+              ? "Preparing Drive Folders…"
+              : driveFolders?.initialized
+              ? "Google Drive Folders Ready"
+              : "Google Drive Folders"}
           </button>
           <input
             ref={fileInputRef}
@@ -498,6 +545,44 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
             onChange={(e) => e.target.files && addFiles(e.target.files)}
           />
         </div>
+
+        {/* Google Drive Folders summary when initialized */}
+        {driveFolders?.initialized && (
+          <div className="bg-emerald-50/60 border border-emerald-200 px-4 py-3 text-xs text-emerald-950 flex flex-wrap items-center gap-2">
+            <span className="font-medium flex items-center gap-1.5 mr-2">
+              <FolderCheck size={14} className="text-emerald-700" />
+              Private Drive folders initialized:
+            </span>
+            {Object.keys(driveFolders.folders)
+              .filter((cat) => cat !== "root")
+              .map((cat) => (
+                <span
+                  key={cat}
+                  className="bg-white border border-emerald-200 px-2 py-0.5 text-emerald-800"
+                >
+                  {cat}
+                </span>
+              ))}
+          </div>
+        )}
+
+        {/* Google Drive resumable bulk uploader */}
+        <DriveUploadPanel
+          token={token}
+          clientId={clientId}
+          albumId={folderId}
+          quotaBytes={quotaBytes}
+          usedBytes={usedBytes}
+          foldersInitialized={Boolean(driveFolders?.initialized)}
+          onUploadComplete={async () => {
+            await Promise.all([
+              mutateDetail(),
+              mutateStorage(),
+              mutateClient(),
+              mutateDriveFolders(),
+            ]);
+          }}
+        />
 
         {/* Folders grid */}
         <section>
@@ -627,19 +712,35 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
           ) : photosInFolder.length === 0 ? (
             <div className="border border-dashed border-stone-200 bg-white p-8 text-center text-sm text-stone-400">
               <ImageIcon size={24} className="mx-auto mb-3 text-stone-300" />
-              No photos in this folder yet. Use <strong>Upload to this folder</strong> above — photos are auto-compressed to 2 MB.
+              No photos in this folder yet. Use <strong>Google Drive Bulk Upload</strong> above to upload directly to this client&apos;s private Drive folder.
             </div>
           ) : (
             <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-6 gap-2">
-              {photosInFolder.map((p) => (
-                <div key={p.id} className="relative aspect-square bg-stone-100 overflow-hidden group">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={p.thumbnail_url}
-                    alt={p.filename}
-                    className="w-full h-full object-cover"
-                    loading="lazy"
-                  />
+              {photosInFolder.map((p) => {
+                const thumbSrc = resolveMediaUrl(p.thumbnail_url);
+                return (
+                <div key={p.id} className="relative aspect-square bg-stone-100 overflow-hidden group border border-stone-200">
+                  {thumbSrc ? (
+                    /* eslint-disable-next-line @next/next/no-img-element */
+                    <img
+                      src={thumbSrc}
+                      alt={p.filename}
+                      className="w-full h-full object-cover"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex flex-col items-center justify-center p-2 text-center bg-stone-50 text-stone-500">
+                      <HardDrive size={20} className="mb-1.5 text-stone-400" />
+                      <span className="text-[10px] font-mono truncate max-w-full text-stone-700">
+                        {p.filename}
+                      </span>
+                      {p.drive_category && (
+                        <span className="text-[9px] uppercase tracking-wider text-stone-400 mt-0.5">
+                          {p.drive_category}
+                        </span>
+                      )}
+                    </div>
+                  )}
                   {p.is_selected && (
                     <div
                       className="absolute top-1.5 left-1.5 bg-rose-600 text-white rounded-full p-0.5"
@@ -660,7 +761,8 @@ export default function ClientWorkspace({ token, clientId, folderId }: Props) {
                     <Trash2 size={12} />
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

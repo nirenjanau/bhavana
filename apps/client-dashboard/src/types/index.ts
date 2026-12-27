@@ -7,6 +7,7 @@ export interface Photo {
   filename: string;
   width: number;
   height: number;
+  storage_provider?: string;
   is_liked: boolean;
   is_selected: boolean;
   selected_at?: string | null;
@@ -64,6 +65,7 @@ export interface AdminSelectedPhoto {
   height: number | null;
   file_size: number | string;
   album_id: string | null;
+  storage_provider?: string;
   selected_at: string | null;
   updated_at: string;
 }
@@ -117,6 +119,73 @@ export interface StorageUsage {
   used_bytes: number;
   photo_count: number;
   folder_count: number;
+}
+
+export interface GoogleDriveStatusResponse {
+  configured: boolean;
+  missing_env: string[];
+  redirect_uri: string | null;
+  requested_scopes: string[];
+  connection: {
+    status: "connected" | "disconnected" | "error";
+    connected: boolean;
+    has_refresh_token: boolean;
+    google_email: string | null;
+    google_display_name: string | null;
+    google_photo_url: string | null;
+    scopes: string[];
+    total_storage_bytes: string | null;
+    used_storage_bytes: string | null;
+    available_storage_bytes: string | null;
+    storage_quota: {
+      limit_bytes: string | null;
+      usage_bytes: string | null;
+      usage_in_drive_bytes: string | null;
+      usage_in_trash_bytes: string | null;
+      available_bytes: string | null;
+    };
+    last_error: string | null;
+    connected_at: string | null;
+    last_verified_at: string | null;
+    disconnected_at: string | null;
+    updated_at: string | null;
+  };
+}
+
+export type DriveUploadCategory =
+  | "Traditional"
+  | "Candid"
+  | "Camera 1"
+  | "Camera 2"
+  | "Drone"
+  | "Other";
+
+export interface ClientDriveFoldersResponse {
+  initialized: boolean;
+  rootFolderId: string | null;
+  folders: Record<string, string>;
+}
+
+export interface DriveUploadInitResponse {
+  uploadUrl: string;
+  driveFolderId: string;
+  category: DriveUploadCategory;
+}
+
+export interface DriveUploadCompleteResponse {
+  photo: {
+    id: string;
+    filename: string;
+    storage_provider: string;
+    drive_file_id: string | null;
+    drive_category: string | null;
+    file_size: number | string;
+  };
+  duplicate?: boolean;
+  storage: {
+    quota_bytes: number;
+    used_bytes: number;
+  };
 }
 
 export type Filter = "all" | "liked" | "selected";

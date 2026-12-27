@@ -1,13 +1,15 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { Users, Upload, CheckSquare, LayoutDashboard, LogOut, Heart } from "lucide-react";
+import { Users, Upload, CheckSquare, LayoutDashboard, LogOut, Heart, HardDrive } from "lucide-react";
 import { signOut } from "next-auth/react";
+import toast from "react-hot-toast";
 import ClientsPanel from "./ClientsPanel";
 import UploadPanel from "./UploadPanel";
 import SelectionsPanel from "./SelectionsPanel";
+import GoogleDrivePanel from "./GoogleDrivePanel";
 
-type AdminTab = "overview" | "clients" | "upload" | "selections";
+type AdminTab = "overview" | "clients" | "upload" | "selections" | "storage";
 
 interface Props {
   token: string;
@@ -16,11 +18,49 @@ interface Props {
 export default function AdminDashboard({ token }: Props) {
   const [activeTab, setActiveTab] = useState<AdminTab>("overview");
 
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tabParam = params.get("tab");
+    const driveStatus = params.get("drive_status");
+    const driveEmail = params.get("drive_email");
+    const driveError = params.get("drive_error");
+
+    if (tabParam === "storage" || driveStatus || driveError) {
+      setActiveTab("storage");
+    } else if (
+      tabParam === "clients" ||
+      tabParam === "upload" ||
+      tabParam === "selections"
+    ) {
+      setActiveTab(tabParam);
+    }
+
+    if (driveStatus === "connected") {
+      toast.success(
+        driveEmail
+          ? `Connected Google Drive: ${driveEmail}`
+          : "Google Drive account connected"
+      );
+    } else if (driveError) {
+      toast.error(driveError, { duration: 6000 });
+    }
+
+    if (driveStatus || driveError) {
+      params.delete("drive_status");
+      params.delete("drive_email");
+      params.delete("drive_error");
+      const nextQuery = params.toString();
+      const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ""}`;
+      window.history.replaceState({}, "", nextUrl);
+    }
+  }, []);
+
   const tabs: { id: AdminTab; label: string; icon: React.ReactNode }[] = [
     { id: "overview", label: "Overview", icon: <LayoutDashboard size={16} /> },
     { id: "clients", label: "Clients", icon: <Users size={16} /> },
     { id: "upload", label: "Upload Photos", icon: <Upload size={16} /> },
     { id: "selections", label: "Selections", icon: <CheckSquare size={16} /> },
+    { id: "storage", label: "Google Drive", icon: <HardDrive size={16} /> },
   ];
 
   return (
@@ -101,6 +141,7 @@ export default function AdminDashboard({ token }: Props) {
           {activeTab === "clients" && <ClientsPanel token={token} />}
           {activeTab === "upload" && <UploadPanel token={token} />}
           {activeTab === "selections" && <SelectionsPanel token={token} />}
+          {activeTab === "storage" && <GoogleDrivePanel token={token} />}
         </div>
       </main>
     </div>

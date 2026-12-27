@@ -5,6 +5,7 @@ import Image from "next/image";
 import { X, Heart, Download, ChevronLeft, ChevronRight, Lock } from "lucide-react";
 import type { Photo } from "@/types";
 import { formatTimestamp } from "@/lib/api";
+import { resolveMediaUrl } from "@/lib/media";
 
 interface Props {
   photos: Photo[];
@@ -158,7 +159,7 @@ export default function PhotoLightbox({
 
         <div className="relative w-full h-full px-12 sm:px-16 py-4">
           <Image
-            src={photo.preview_url}
+            src={resolveMediaUrl(photo.preview_url)}
             alt={photo.filename}
             fill
             className="object-contain"

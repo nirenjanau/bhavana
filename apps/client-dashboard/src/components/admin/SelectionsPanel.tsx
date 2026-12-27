@@ -40,6 +40,7 @@ import {
   markClientSelectionsReviewed,
   setClientSelectionLock,
 } from "@/lib/api";
+import { resolveMediaUrl } from "@/lib/media";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 
@@ -124,7 +125,7 @@ function AdminLightbox({
 
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
-          src={photo.preview_url}
+          src={resolveMediaUrl(photo.preview_url)}
           alt={photo.filename}
           className="max-h-full max-w-full object-contain"
         />
@@ -153,6 +154,7 @@ function SelectedThumb({
   onDownload: () => void;
 }) {
   const [imgError, setImgError] = useState(false);
+  const thumbSrc = resolveMediaUrl(photo.thumbnail_url);
 
   return (
     <div className="bg-white border border-stone-200 overflow-hidden group">
@@ -160,7 +162,7 @@ function SelectedThumb({
         onClick={onZoom}
         className="relative aspect-square bg-stone-100 cursor-pointer overflow-hidden"
       >
-        {imgError ? (
+        {imgError || !thumbSrc ? (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 text-stone-400">
             <ImageOff size={20} />
             <span className="text-[10px] px-2 truncate max-w-full">
@@ -170,7 +172,7 @@ function SelectedThumb({
         ) : (
           /* eslint-disable-next-line @next/next/no-img-element */
           <img
-            src={photo.thumbnail_url}
+            src={thumbSrc}
             alt={photo.filename}
             loading="lazy"
             onError={() => setImgError(true)}
@@ -354,10 +356,13 @@ function ClientSelectionCard({
           client.id,
           photo.photo_id
         );
+        const resolvedUrl = resolveMediaUrl(url);
         const a = document.createElement("a");
-        a.href = url;
+        a.href = resolvedUrl;
         a.download = filename;
-        a.target = "_blank";
+        if (/^https?:\/\//i.test(resolvedUrl)) {
+          a.target = "_blank";
+        }
         document.body.appendChild(a);
         a.click();
         a.remove();
